@@ -3,9 +3,12 @@ package com.herobot.ui.components
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,10 +18,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -27,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -39,9 +48,12 @@ import com.herobot.model.ChatMessage
 
 private val URL_REGEX = Regex("https?://\\S+")
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatMessageRow(
     message: ChatMessage,
+    isSpeaking: Boolean = false,
+    onPlayAudioClick: ((ChatMessage) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isUser = message.type == ChatMessage.Type.USER
@@ -154,12 +166,101 @@ fun ChatMessageRow(
                 }
             }
 
-            if (!isUser && message.source != null) {
-                SourceBadge(
-                    source = message.source,
-                    modelId = message.modelId,
-                    roleTitle = message.roleTitle,
-                    modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+            val showPlayAudio = !message.isStreaming &&
+                message.text.isNotBlank() &&
+                onPlayAudioClick != null
+            val showSourceBadge = !isUser && message.source != null
+
+            if (showPlayAudio || showSourceBadge) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(
+                        space = 8.dp,
+                        alignment = if (isUser) Alignment.End else Alignment.Start
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+                    modifier = Modifier.padding(
+                        start = if (isUser) 0.dp else 4.dp,
+                        end = if (isUser) 4.dp else 0.dp,
+                        top = 2.dp
+                    )
+                ) {
+                    if (showPlayAudio) {
+                        AudioPlaybackButton(
+                            messageId = message.id,
+                            isSpeaking = isSpeaking,
+                            onClick = { onPlayAudioClick?.invoke(message) }
+                        )
+                    }
+                    if (!isUser) {
+                        message.source?.let { messageSource ->
+                            SourceBadge(
+                                source = messageSource,
+                                modelId = message.modelId,
+                                roleTitle = message.roleTitle,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioPlaybackButton(
+    messageId: Long,
+    isSpeaking: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val containerColor = if (isSpeaking) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+    }
+    val contentColor = if (isSpeaking) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .testTag("play_audio_button_$messageId")
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = containerColor,
+            tonalElevation = if (isSpeaking) 2.dp else 0.dp
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+            ) {
+                Icon(
+                    imageVector = if (isSpeaking) {
+                        Icons.Rounded.Stop
+                    } else {
+                        Icons.AutoMirrored.Rounded.VolumeUp
+                    },
+                    contentDescription = stringResource(
+                        if (isSpeaking) R.string.stop_audio_cd else R.string.play_audio_cd
+                    ),
+                    tint = contentColor,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = stringResource(
+                        if (isSpeaking) R.string.stop_audio_label else R.string.play_audio_label
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = contentColor
                 )
             }
         }

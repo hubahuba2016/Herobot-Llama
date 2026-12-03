@@ -155,6 +155,7 @@ private fun AuthenticatedChatHost(
     )
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val speakingMessageId by voiceAssistant.speakingMessageId.collectAsStateWithLifecycle()
 
     val openModelFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -186,6 +187,10 @@ private fun AuthenticatedChatHost(
         if (!uiState.isTtsEnabled) {
             voiceAssistant.stop()
         }
+    }
+
+    LaunchedEffect(uiState.activeSessionId) {
+        voiceAssistant.stop()
     }
 
     LaunchedEffect(Unit) {
@@ -240,6 +245,19 @@ private fun AuthenticatedChatHost(
             viewModel.prepareForSignOut()
             signOut(credentialManager = credentialManager, scope = scope)
         },
-        onClearChat = viewModel::clearChat
+        onClearChat = {
+            voiceAssistant.stop()
+            viewModel.clearChat()
+        },
+        speakingMessageId = speakingMessageId,
+        onPlayMessageAudio = { message ->
+            if (!voiceAssistant.toggleMessageAudio(message.id, message.text)) {
+                Toast.makeText(
+                    context,
+                    "Text-to-speech is not ready on this device.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     )
 }

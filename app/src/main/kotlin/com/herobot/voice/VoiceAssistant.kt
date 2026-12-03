@@ -4,13 +4,23 @@ import android.content.Context
 import android.content.Intent
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 
 class VoiceAssistant(context: Context) : TextToSpeech.OnInitListener {
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+
+    @Volatile
+    private var activeUtteranceId: String? = null
+
+    private val _speakingMessageId = MutableStateFlow<Long?>(null)
+    val speakingMessageId: StateFlow<Long?> = _speakingMessageId.asStateFlow()
 
     init {
         try {
@@ -24,6 +34,38 @@ class VoiceAssistant(context: Context) : TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS && tts != null) {
             try {
                 tts?.language = Locale.US
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId == activeUtteranceId) {
+                            activeUtteranceId = null
+                            _speakingMessageId.value = null
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId == activeUtteranceId) {
+                            activeUtteranceId = null
+                            _speakingMessageId.value = null
+                        }
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (utteranceId == activeUtteranceId) {
+                            activeUtteranceId = null
+                            _speakingMessageId.value = null
+                        }
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (utteranceId == activeUtteranceId) {
+                            activeUtteranceId = null
+                            _speakingMessageId.value = null
+                        }
+                    }
+                })
                 ttsReady = true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to set language on TTS: ${e.message}")
@@ -33,23 +75,48 @@ class VoiceAssistant(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
-    fun speak(text: String) {
+    fun speak(text: String, messageId: Long? = null): Boolean {
         val spokenText = sanitizeForSpeech(text)
-        if (ttsReady && tts != null && spokenText.isNotBlank()) {
-            try {
-                tts?.speak(
-                    spokenText,
-                    TextToSpeech.QUEUE_FLUSH,
-                    null,
-                    "herobot_${System.currentTimeMillis()}"
-                )
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to speak: ${e.message}")
+        if (!ttsReady || tts == null || spokenText.isBlank()) {
+            return false
+        }
+        val utteranceId = "herobot_${messageId ?: "auto"}_${System.currentTimeMillis()}"
+        return try {
+            activeUtteranceId = utteranceId
+            _speakingMessageId.value = messageId
+            val result = tts?.speak(
+                spokenText,
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                utteranceId
+            )
+            if (result == TextToSpeech.ERROR) {
+                activeUtteranceId = null
+                _speakingMessageId.value = null
+                false
+            } else {
+                true
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to speak: ${e.message}")
+            activeUtteranceId = null
+            _speakingMessageId.value = null
+            false
+        }
+    }
+
+    fun toggleMessageAudio(messageId: Long, text: String): Boolean {
+        return if (_speakingMessageId.value == messageId) {
+            stop()
+            true
+        } else {
+            speak(text = text, messageId = messageId)
         }
     }
 
     fun stop() {
+        activeUtteranceId = null
+        _speakingMessageId.value = null
         try {
             tts?.stop()
         } catch (e: Exception) {
@@ -58,6 +125,8 @@ class VoiceAssistant(context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun shutdown() {
+        activeUtteranceId = null
+        _speakingMessageId.value = null
         try {
             tts?.stop()
             tts?.shutdown()

@@ -25,6 +25,11 @@
     <string name="menu_voice_off">Voice Replies: Off</string>
     <string name="menu_train">Train HeroBot</string>
     <string name="menu_clear_chat">Clear Conversation</string>
+    <string name="play_audio_label">Play audio</string>
+    <string name="stop_audio_label">Stop</string>
+    <string name="play_audio_cd">Play message audio</string>
+    <string name="stop_audio_cd">Stop message audio</string>
+    <string name="scroll_to_bottom_cd">Scroll to latest message</string>
     <string name="sign_in_with_google">Sign in with Google</string>
     <string name="sign_out">Sign out</string>
 </resources>

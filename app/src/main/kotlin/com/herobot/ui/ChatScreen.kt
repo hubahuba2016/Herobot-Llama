@@ -34,6 +34,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
@@ -65,6 +67,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -73,11 +76,14 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -94,6 +100,7 @@ import com.herobot.ai.AssistantRole
 import com.herobot.ai.LocalAccelerator
 import com.herobot.ai.LocalModelStatus
 import com.herobot.ai.ReasoningSelection
+import com.herobot.model.ChatMessage
 import com.herobot.ui.components.AccountDialog
 import com.herobot.ui.components.ChatMessageRow
 import com.herobot.ui.components.HistoryDialog
@@ -141,16 +148,42 @@ fun ChatScreen(
     onNewChatSession: () -> Unit,
     onDeleteSession: (String) -> Unit,
     onSignOutClick: () -> Unit,
-    onClearChat: () -> Unit
+    onClearChat: () -> Unit,
+    speakingMessageId: Long? = null,
+    onPlayMessageAudio: (ChatMessage) -> Unit = {}
 ) {
     var inputText by rememberSaveable { mutableStateOf("") }
     var showOverflowMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    var autoFollowBottom by remember { mutableStateOf(true) }
+    val showScrollToBottom by remember {
+        derivedStateOf { uiState.messages.isNotEmpty() && listState.canScrollForward }
+    }
+    val viewportHeight by remember {
+        derivedStateOf { listState.layoutInfo.viewportSize.height }
+    }
 
-    val lastMessageLength = uiState.messages.lastOrNull()?.text?.length ?: 0
-    LaunchedEffect(uiState.messages.size, lastMessageLength) {
-        if (uiState.messages.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.messages.size - 1)
+    LaunchedEffect(listState.isScrollInProgress, listState.canScrollForward) {
+        if (listState.isScrollInProgress && listState.canScrollForward) {
+            autoFollowBottom = false
+        } else if (!listState.canScrollForward) {
+            autoFollowBottom = true
+        }
+    }
+
+    LaunchedEffect(uiState.activeSessionId) {
+        autoFollowBottom = true
+    }
+
+    val lastMessage = uiState.messages.lastOrNull()
+    val lastMessageLength = lastMessage?.text?.length ?: 0
+    LaunchedEffect(uiState.activeSessionId, uiState.messages.size, lastMessageLength, viewportHeight) {
+        if (uiState.messages.isNotEmpty() && autoFollowBottom && !listState.isScrollInProgress) {
+            listState.scrollToItem(
+                index = uiState.messages.lastIndex,
+                scrollOffset = 100_000
+            )
         }
     }
 
@@ -424,16 +457,52 @@ fun ChatScreen(
                     } else {
                         LazyColumn(
                             state = listState,
-                            contentPadding = PaddingValues(vertical = 12.dp),
+                            contentPadding = PaddingValues(top = 12.dp, bottom = 20.dp),
                             modifier = Modifier
                                 .fillMaxSize()
                                 .testTag("chat_message_list")
                         ) {
                             items(
-                                items = uiState.messages,
-                                key = { it.id }
-                            ) { message ->
-                                ChatMessageRow(message = message)
+                                count = uiState.messages.size,
+                                key = { index -> "${uiState.messages[index].id}_$index" }
+                            ) { index ->
+                                val message = uiState.messages[index]
+                                ChatMessageRow(
+                                    message = message,
+                                    isSpeaking = speakingMessageId == message.id,
+                                    onPlayAudioClick = onPlayMessageAudio
+                                )
+                            }
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showScrollToBottom,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(12.dp)
+                        ) {
+                            SmallFloatingActionButton(
+                                onClick = {
+                                    autoFollowBottom = true
+                                    coroutineScope.launch {
+                                        if (uiState.messages.isNotEmpty()) {
+                                            listState.animateScrollToItem(
+                                                index = uiState.messages.lastIndex,
+                                                scrollOffset = 100_000
+                                            )
+                                        }
+                                    }
+                                },
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.testTag("scroll_to_bottom_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = stringResource(R.string.scroll_to_bottom_cd)
+                                )
                             }
                         }
                     }
@@ -580,6 +649,7 @@ fun ChatScreen(
                             keyboardActions = KeyboardActions(
                                 onSend = {
                                     if (inputText.isNotBlank() && !uiState.isProcessing) {
+                                        autoFollowBottom = true
                                         onSendInput(inputText)
                                         inputText = ""
                                     }
@@ -624,6 +694,7 @@ fun ChatScreen(
                                     enabled = !uiState.isProcessing,
                                     onClick = {
                                         if (inputText.isNotBlank()) {
+                                            autoFollowBottom = true
                                             onSendInput(inputText)
                                             inputText = ""
                                         }
@@ -717,7 +788,8 @@ private fun EmptyChatWelcome(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 16.dp)
     ) {
         Image(
             painter = painterResource(id = R.drawable.img_herobot_avatar),
