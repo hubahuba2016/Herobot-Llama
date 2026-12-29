@@ -1784,6 +1784,8 @@ class ChatViewModel(
                 it.copy(
                     activeSessionId = newSessionId,
                     isProcessing = false,
+                    isRoundtableRunning = false,
+                    roundtableStatusText = null,
                     isUsingOllamaFallback = false,
                     isUsingOnDeviceGemma = false,
                     errorMessage = null,
@@ -1804,6 +1806,7 @@ class ChatViewModel(
                 activeGenerationJob?.cancel()
                 streamingBotMessage = null
                 pendingUserMessage = null
+                persistedMessages = emptyList()
                 geminiService.clearHistory()
                 onDeviceGemmaService.resetConversation()
                 val nextSessionId = conversationRepository.getOrCreateDefaultSession(currentUserId)
@@ -1812,12 +1815,15 @@ class ChatViewModel(
                     it.copy(
                         activeSessionId = nextSessionId,
                         isProcessing = false,
+                        isRoundtableRunning = false,
+                        roundtableStatusText = null,
                         isUsingOllamaFallback = false,
                         isUsingOnDeviceGemma = false,
                         errorMessage = null,
                         lastFailedPrompt = null
                     )
                 }
+                refreshVisibleMessages()
             }
         }
     }
@@ -1872,6 +1878,8 @@ class ChatViewModel(
         _uiState.update {
             it.copy(
                 isProcessing = false,
+                isRoundtableRunning = false,
+                roundtableStatusText = null,
                 isUsingOllamaFallback = false,
                 isUsingOnDeviceGemma = false,
                 errorMessage = null,
