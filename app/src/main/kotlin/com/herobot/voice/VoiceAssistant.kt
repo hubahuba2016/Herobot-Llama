@@ -45,6 +45,7 @@ class VoiceAssistant(context: Context) : TextToSpeech.OnInitListener {
                     }
 
                     @Deprecated("Deprecated in Java")
+                    @Suppress("OVERRIDE_DEPRECATION")
                     override fun onError(utteranceId: String?) {
                         if (utteranceId == activeUtteranceId) {
                             activeUtteranceId = null

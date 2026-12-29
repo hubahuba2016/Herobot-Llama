@@ -26,6 +26,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestore
 import com.herobot.ai.LocalModelManager
+import com.herobot.ai.ModelManagerRepository
 import com.herobot.ai.OnDeviceGemmaService
 import com.herobot.ai.configureAppCheck
 import com.herobot.auth.attemptAutoSignIn
@@ -131,17 +132,24 @@ private fun AuthenticatedChatHost(
                     R.raw.chatbot_training_data
                 )
                 val repository = UserChatRepository(db)
+                val database = HeroBotDatabase.getInstance(app)
                 val conversationRepository = ConversationHistoryRepository(
-                    HeroBotDatabase.getInstance(app).conversationDao()
+                    database.conversationDao()
                 )
                 val apiKeyStore = UserApiKeyStore(app)
                 val localModelManager = LocalModelManager(app)
                 val onDeviceGemmaService = OnDeviceGemmaService(app)
+                val modelManagerRepository = ModelManagerRepository(
+                    dao = database.modelRegistryDao(),
+                    localModelManager = localModelManager,
+                    onDeviceGemmaService = onDeviceGemmaService
+                )
 
                 ChatViewModel(
                     localEngine = localEngine,
                     userRepository = repository,
                     conversationRepository = conversationRepository,
+                    modelManagerRepository = modelManagerRepository,
                     apiKeyStore = apiKeyStore,
                     localModelManager = localModelManager,
                     onDeviceGemmaService = onDeviceGemmaService,
@@ -237,9 +245,31 @@ private fun AuthenticatedChatHost(
         onClearPersonalApiKey = viewModel::clearPersonalApiKey,
         onOpenHistoryDialog = viewModel::openHistoryDialog,
         onDismissHistoryDialog = viewModel::dismissHistoryDialog,
+        onHistorySearchChange = viewModel::updateHistorySearchQuery,
+        onPreviewSession = viewModel::previewRoomTranscript,
+        onCloseSessionPreview = viewModel::closeRoomTranscriptPreview,
         onSelectSession = viewModel::selectSession,
         onNewChatSession = viewModel::startNewSession,
         onDeleteSession = viewModel::deleteSession,
+        onOpenModelManagerDialog = viewModel::openModelManagerDialog,
+        onDismissModelManagerDialog = viewModel::dismissModelManagerDialog,
+        onToggleModelEnabled = viewModel::setModelEnabled,
+        onToggleModelRoundtable = viewModel::setModelInRoundtable,
+        onMoveModelPriorityUp = viewModel::moveModelPriorityUp,
+        onMoveModelPriorityDown = viewModel::moveModelPriorityDown,
+        onPingModel = viewModel::pingModel,
+        onUpdateModelConfig = viewModel::updateModelConfig,
+        onDeleteCustomModel = viewModel::deleteCustomModel,
+        onSyncOllamaModels = viewModel::syncOllamaModels,
+        onAddCustomModel = viewModel::addCustomModel,
+        onOpenRoundtableDialog = viewModel::openRoundtableDialog,
+        onDismissRoundtableDialog = viewModel::dismissRoundtableDialog,
+        onToggleRoundtableMode = viewModel::setRoundtableMode,
+        onSelectRoundtableStyle = viewModel::setRoundtableStyle,
+        onSelectRoundtableRounds = viewModel::setRoundtableRounds,
+        onToggleRoundtableConsensus = viewModel::setRoundtableIncludeConsensus,
+        onStartRoundtableConversation = { topic -> viewModel.startRoundtableConversation(topic) },
+        onStopGeneration = viewModel::stopGeneration,
         onSignOutClick = {
             voiceAssistant.stop()
             viewModel.prepareForSignOut()

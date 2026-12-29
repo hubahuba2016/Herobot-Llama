@@ -30,6 +30,10 @@
     <string name="play_audio_cd">Play message audio</string>
     <string name="stop_audio_cd">Stop message audio</string>
     <string name="scroll_to_bottom_cd">Scroll to latest message</string>
+    <string name="model_manager_cd">Model manager</string>
+    <string name="menu_model_manager">Model Manager</string>
+    <string name="menu_model_chat">Multi-Model Chat</string>
+    <string name="stop_generation_cd">Stop generation</string>
     <string name="sign_in_with_google">Sign in with Google</string>
     <string name="sign_out">Sign out</string>
 </resources>

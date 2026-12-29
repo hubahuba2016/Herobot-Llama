@@ -44,13 +44,64 @@ interface ConversationDao {
 
     @Query(
         """
-        SELECT * FROM conversation_sessions
-        WHERE userId = :userId
-        ORDER BY updatedAtMillis DESC
+        SELECT * FROM conversation_sessions s
+        WHERE s.userId = :userId
+        ORDER BY
+            CASE WHEN EXISTS (
+                SELECT 1 FROM conversation_messages m WHERE m.sessionId = s.id AND m.userId = :userId
+            ) THEN 1 ELSE 0 END DESC,
+            s.updatedAtMillis DESC
         LIMIT 1
         """
     )
     suspend fun getLatestSession(userId: String): ConversationSessionEntity?
+
+    @Query(
+        """
+        SELECT * FROM conversation_messages
+        WHERE sessionId = :sessionId AND userId = :userId
+        ORDER BY clientTimestampMillis ASC, id ASC
+        """
+    )
+    suspend fun getMessagesForSessionOnce(
+        userId: String,
+        sessionId: String
+    ): List<ConversationMessageEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM conversation_messages
+        WHERE userId = :userId
+        """
+    )
+    fun observeTotalMessageCount(userId: String): Flow<Int>
+
+    @Query(
+        """
+        SELECT m.sessionId AS sessionId,
+               s.title AS sessionTitle,
+               m.text AS text,
+               m.senderType AS senderType,
+               m.source AS source,
+               m.clientTimestampMillis AS clientTimestampMillis
+        FROM conversation_messages m
+        INNER JOIN conversation_sessions s ON s.id = m.sessionId
+        WHERE m.userId = :userId
+          AND (
+              m.text LIKE '%' || :query || '%'
+              OR s.title LIKE '%' || :query || '%'
+              OR COALESCE(m.modelId, '') LIKE '%' || :query || '%'
+              OR COALESCE(m.roleTitle, '') LIKE '%' || :query || '%'
+          )
+        ORDER BY m.clientTimestampMillis DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun searchMessagesAcrossRooms(
+        userId: String,
+        query: String,
+        limit: Int = 80
+    ): List<CrossSessionMessageRow>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSession(session: ConversationSessionEntity)

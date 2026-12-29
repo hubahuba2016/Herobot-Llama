@@ -82,6 +82,41 @@ fun ChatMessageRow(
             horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
             modifier = Modifier.widthIn(max = 320.dp)
         ) {
+            val isRoundtableTurn = !isUser && (
+                message.roleTitle?.startsWith("Roundtable", ignoreCase = true) == true ||
+                    message.roleTitle?.startsWith("Synthesis", ignoreCase = true) == true
+                )
+            if (isRoundtableTurn) {
+                val isSynthesis = message.roleTitle?.startsWith("Synthesis", ignoreCase = true) == true
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSynthesis) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                    modifier = Modifier
+                        .padding(start = 2.dp, bottom = 3.dp)
+                        .testTag("roundtable_speaker_header")
+                ) {
+                    Text(
+                        text = buildString {
+                            append(message.roleTitle.orEmpty())
+                            if (!message.modelId.isNullOrBlank()) {
+                                append(" • ").append(message.modelId)
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isSynthesis) {
+                            MaterialTheme.colorScheme.onTertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
             val bubbleShape = if (isUser) {
                 RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp)
             } else {

@@ -63,6 +63,57 @@ object OllamaClient {
     fun resolveGenerateEndpoint(endpointUrl: String): String =
         "${resolveBaseUrl(endpointUrl)}/api/generate"
 
+    fun resolveTagsEndpoint(endpointUrl: String): String =
+        "${resolveBaseUrl(endpointUrl)}/api/tags"
+
+    fun parseInstalledModelsJson(rawJson: String): List<String> {
+        if (rawJson.isBlank()) return emptyList()
+        return try {
+            val root = JSONObject(rawJson)
+            val modelsArray = root.optJSONArray("models") ?: return emptyList()
+            buildList {
+                for (i in 0 until modelsArray.length()) {
+                    val name = modelsArray.optJSONObject(i)?.optString("name").orEmpty().trim()
+                    if (name.isNotEmpty() && name !in this) {
+                        add(name)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun fetchInstalledModels(endpointUrl: String = DEFAULT_ENDPOINT_URL): Result<List<String>> {
+        var conn: HttpURLConnection? = null
+        val tagsUrl = resolveTagsEndpoint(endpointUrl)
+        return try {
+            val url = URI.create(tagsUrl).toURL()
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 8_000
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                return Result.failure(IllegalStateException("Ollama HTTP $code at $tagsUrl"))
+            }
+            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            Result.success(parseInstalledModelsJson(body))
+        } catch (e: Exception) {
+            val message = when (e) {
+                is ConnectException, is UnknownHostException ->
+                    "Could not reach Ollama at $tagsUrl."
+                is SocketTimeoutException ->
+                    "Timed out reaching Ollama at $tagsUrl."
+                else -> e.localizedMessage ?: "Failed to query Ollama models."
+            }
+            Result.failure(IllegalStateException(message, e))
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     fun buildChatRequestPayload(
         userPrompt: String,
         history: List<OllamaChatTurn>,
@@ -72,11 +123,15 @@ object OllamaClient {
         temperature: Double,
         topP: Double,
         stream: Boolean,
-        crossSessionMemories: List<String> = emptyList()
+        crossSessionMemories: List<String> = emptyList(),
+        systemInstructionOverride: String? = null
     ): JSONObject {
         val resolvedModel = model.trim().ifEmpty { DEFAULT_MODEL }
+        val baseInstruction = systemInstructionOverride?.trim()?.takeIf { it.isNotEmpty() }
+            ?: CONVERSATIONAL_REASONING_INSTRUCTION
         val systemText = buildString {
-            append(CONVERSATIONAL_REASONING_INSTRUCTION)
+            append(baseInstruction)
+            if (!baseInstruction.endsWith('\n')) append('\n')
             if (MathEngine.isMathematicsRequest(userPrompt)) {
                 append("For mathematics, show the relevant formula, necessary calculation steps, units when applicable, and verify the result. Do not use web search or cite web sources.\n")
             }
@@ -147,7 +202,8 @@ object OllamaClient {
         temperature: Double = 0.7,
         topP: Double = 0.9,
         endpointUrl: String = DEFAULT_ENDPOINT_URL,
-        crossSessionMemories: List<String> = emptyList()
+        crossSessionMemories: List<String> = emptyList(),
+        systemInstructionOverride: String? = null
     ): Flow<OllamaStreamEvent> = flow {
         val resolvedModel = model.trim().ifEmpty { DEFAULT_MODEL }
         val chatUrl = resolveChatEndpoint(endpointUrl)
@@ -175,7 +231,8 @@ object OllamaClient {
                 temperature = temperature,
                 topP = topP,
                 stream = true,
-                crossSessionMemories = crossSessionMemories
+                crossSessionMemories = crossSessionMemories,
+                systemInstructionOverride = systemInstructionOverride
             ).toString()
 
             conn.outputStream.use { os ->

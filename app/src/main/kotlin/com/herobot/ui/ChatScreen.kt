@@ -48,11 +48,14 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
@@ -97,14 +100,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.herobot.R
 import com.herobot.ai.AssistantRole
+import com.herobot.ai.ConversationStyle
 import com.herobot.ai.LocalAccelerator
 import com.herobot.ai.LocalModelStatus
 import com.herobot.ai.ReasoningSelection
+import com.herobot.data.DBHelper
+import com.herobot.data.local.ManagedModelEntity
+import com.herobot.data.local.ModelProvider
+import com.herobot.engine.OllamaClient
 import com.herobot.model.ChatMessage
 import com.herobot.ui.components.AccountDialog
 import com.herobot.ui.components.ChatMessageRow
 import com.herobot.ui.components.HistoryDialog
+import com.herobot.ui.components.ModelManagerDialog
 import com.herobot.ui.components.ParametersDialog
+import com.herobot.ui.components.RoundtableDialog
 import com.herobot.ui.components.TrainBotDialog
 
 private val STARTER_PROMPTS = listOf(
@@ -144,9 +154,31 @@ fun ChatScreen(
     onClearPersonalApiKey: () -> Unit,
     onOpenHistoryDialog: () -> Unit,
     onDismissHistoryDialog: () -> Unit,
+    onHistorySearchChange: (String) -> Unit,
+    onPreviewSession: (String) -> Unit,
+    onCloseSessionPreview: () -> Unit,
     onSelectSession: (String) -> Unit,
     onNewChatSession: () -> Unit,
     onDeleteSession: (String) -> Unit,
+    onOpenModelManagerDialog: () -> Unit,
+    onDismissModelManagerDialog: () -> Unit,
+    onToggleModelEnabled: (String, Boolean) -> Unit,
+    onToggleModelRoundtable: (String, Boolean) -> Unit,
+    onMoveModelPriorityUp: (String) -> Unit,
+    onMoveModelPriorityDown: (String) -> Unit,
+    onPingModel: (ManagedModelEntity) -> Unit,
+    onUpdateModelConfig: (String, String, String, String, Double, Double, String?) -> Unit,
+    onDeleteCustomModel: (String) -> Unit,
+    onSyncOllamaModels: (String) -> Unit,
+    onAddCustomModel: (ModelProvider, String, String, String, String, String?) -> Unit,
+    onOpenRoundtableDialog: () -> Unit,
+    onDismissRoundtableDialog: () -> Unit,
+    onToggleRoundtableMode: (Boolean) -> Unit,
+    onSelectRoundtableStyle: (ConversationStyle) -> Unit,
+    onSelectRoundtableRounds: (Int) -> Unit,
+    onToggleRoundtableConsensus: (Boolean) -> Unit,
+    onStartRoundtableConversation: (String) -> Unit,
+    onStopGeneration: () -> Unit,
     onSignOutClick: () -> Unit,
     onClearChat: () -> Unit,
     speakingMessageId: Long? = null,
@@ -235,11 +267,75 @@ fun ChatScreen(
     if (uiState.showHistoryDialog) {
         HistoryDialog(
             sessions = uiState.savedSessions,
+            totalMessageCount = uiState.totalRoomMessageCount,
             activeSessionId = uiState.activeSessionId,
+            searchQuery = uiState.historySearchQuery,
+            searchResults = uiState.historySearchResults,
+            isSearching = uiState.isHistorySearching,
+            previewSessionId = uiState.previewSessionId,
+            previewSessionTitle = uiState.previewSessionTitle,
+            previewMessages = uiState.previewSessionMessages,
+            isLoadingPreview = uiState.isLoadingPreview,
+            onSearchQueryChange = onHistorySearchChange,
+            onPreviewSession = onPreviewSession,
+            onClosePreview = onCloseSessionPreview,
             onSelectSession = onSelectSession,
             onNewChat = onNewChatSession,
             onDeleteSession = onDeleteSession,
             onDismiss = onDismissHistoryDialog
+        )
+    }
+
+    if (uiState.showModelManagerDialog) {
+        ModelManagerDialog(
+            models = uiState.managedModels,
+            ollamaBaseUrl = uiState.parameters[DBHelper.KEY_OLLAMA_URL]
+                ?.trim()?.takeIf { it.isNotEmpty() } ?: OllamaClient.DEFAULT_ENDPOINT_URL,
+            localModelStatus = uiState.localModelStatus,
+            onDeviceEngineState = uiState.onDeviceEngineState,
+            localAccelerator = uiState.localAccelerator,
+            isSyncingOllama = uiState.isSyncingOllama,
+            pingingModelId = uiState.pingingModelId,
+            statusMessage = uiState.modelManagerStatusMessage,
+            onToggleEnabled = onToggleModelEnabled,
+            onToggleRoundtable = onToggleModelRoundtable,
+            onMovePriorityUp = onMoveModelPriorityUp,
+            onMovePriorityDown = onMoveModelPriorityDown,
+            onPingModel = onPingModel,
+            onUpdateModelConfig = onUpdateModelConfig,
+            onDeleteCustomModel = onDeleteCustomModel,
+            onSyncOllamaModels = onSyncOllamaModels,
+            onAddCustomModel = onAddCustomModel,
+            onOpenOnDeviceDownload = {
+                onDismissModelManagerDialog()
+                onOpenParametersDialog()
+            },
+            onOpenParameters = {
+                onDismissModelManagerDialog()
+                onOpenParametersDialog()
+            },
+            onLoadOnDeviceEngine = onLoadLocalModel,
+            onUnloadOnDeviceEngine = onUnloadLocalModel,
+            onSelectAccelerator = onSelectLocalAccelerator,
+            onDismiss = onDismissModelManagerDialog
+        )
+    }
+
+    if (uiState.showRoundtableDialog) {
+        RoundtableDialog(
+            models = uiState.managedModels,
+            isRoundtableModeEnabled = uiState.isRoundtableMode,
+            style = uiState.roundtableStyle,
+            rounds = uiState.roundtableRounds,
+            includeConsensus = uiState.roundtableIncludeConsensus,
+            onToggleRoundtableMode = onToggleRoundtableMode,
+            onSelectStyle = onSelectRoundtableStyle,
+            onSelectRounds = onSelectRoundtableRounds,
+            onToggleConsensus = onToggleRoundtableConsensus,
+            onToggleParticipant = onToggleModelRoundtable,
+            onStartConversation = onStartRoundtableConversation,
+            onOpenModelManager = onOpenModelManagerDialog,
+            onDismiss = onDismissRoundtableDialog
         )
     }
 
@@ -311,12 +407,12 @@ fun ChatScreen(
                             )
                         }
                         IconButton(
-                            onClick = onOpenParametersDialog,
-                            modifier = Modifier.testTag("settings_action_button")
+                            onClick = onOpenModelManagerDialog,
+                            modifier = Modifier.testTag("model_manager_action_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Tune,
-                                contentDescription = stringResource(R.string.settings_action_cd)
+                                imageVector = Icons.Rounded.Hub,
+                                contentDescription = stringResource(R.string.model_manager_cd)
                             )
                         }
                         Box {
@@ -333,6 +429,48 @@ fun ChatScreen(
                                 expanded = showOverflowMenu,
                                 onDismissRequest = { showOverflowMenu = false }
                             ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.menu_model_chat)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Forum,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenRoundtableDialog()
+                                    },
+                                    modifier = Modifier.testTag("menu_roundtable_button")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.menu_model_manager)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Hub,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenModelManagerDialog()
+                                    },
+                                    modifier = Modifier.testTag("menu_model_manager_button")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.settings_action_cd)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Tune,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenParametersDialog()
+                                    },
+                                    modifier = Modifier.testTag("settings_action_button")
+                                )
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.menu_account)) },
                                     leadingIcon = {
@@ -415,10 +553,16 @@ fun ChatScreen(
                     }
                 )
 
-                if (uiState.useGeminiReasoning) {
+                if (uiState.useGeminiReasoning || uiState.isRoundtableMode) {
                     RoleSelectorBar(
                         selection = uiState.reasoningSelection,
-                        onSelect = onSelectReasoningMode
+                        isRoundtableMode = uiState.isRoundtableMode,
+                        roundtableCount = uiState.managedModels.count { it.enabled && it.inRoundtable },
+                        onOpenRoundtable = onOpenRoundtableDialog,
+                        onSelect = { selection ->
+                            onToggleRoundtableMode(false)
+                            onSelectReasoningMode(selection)
+                        }
                     )
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -601,6 +745,8 @@ fun ChatScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = when {
+                                uiState.isRoundtableRunning && !uiState.roundtableStatusText.isNullOrBlank() ->
+                                    uiState.roundtableStatusText
                                 uiState.isUsingOnDeviceGemma ->
                                     "On-Device Gemma 3 1B (${uiState.localAccelerator.label}) is reasoning…"
                                 uiState.isUsingOllamaFallback ->
@@ -611,8 +757,42 @@ fun ChatScreen(
                                     "HeroBot is thinking…"
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = uiState.isRoundtableMode,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            val count = uiState.managedModels.count { it.enabled && it.inRoundtable }
+                            Text(
+                                text = "Model Chat ON • ${uiState.roundtableStyle.label} • $count models • ${uiState.roundtableRounds}R",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onOpenRoundtableDialog) {
+                                Text("Configure")
+                            }
+                            TextButton(onClick = { onToggleRoundtableMode(false) }) {
+                                Text("Off")
+                            }
+                        }
                     }
                 }
 
@@ -684,32 +864,41 @@ fun ChatScreen(
                                 .size(48.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (!uiState.isProcessing) {
-                                        MaterialTheme.colorScheme.primary
+                                    if (uiState.isProcessing) {
+                                        MaterialTheme.colorScheme.errorContainer
                                     } else {
-                                        MaterialTheme.colorScheme.surfaceVariant
+                                        MaterialTheme.colorScheme.primary
                                     }
                                 )
                                 .combinedClickable(
-                                    enabled = !uiState.isProcessing,
                                     onClick = {
-                                        if (inputText.isNotBlank()) {
+                                        if (uiState.isProcessing) {
+                                            onStopGeneration()
+                                        } else if (inputText.isNotBlank()) {
                                             autoFollowBottom = true
                                             onSendInput(inputText)
                                             inputText = ""
                                         }
                                     },
-                                    onLongClick = onOpenTrainDialog
+                                    onLongClick = {
+                                        if (!uiState.isProcessing) onOpenTrainDialog()
+                                    }
                                 )
-                                .testTag("send_button")
+                                .testTag(if (uiState.isProcessing) "stop_generation_button" else "send_button")
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = stringResource(R.string.send_cd),
-                                tint = if (!uiState.isProcessing) {
-                                    MaterialTheme.colorScheme.onPrimary
+                                imageVector = if (uiState.isProcessing) {
+                                    Icons.Rounded.Stop
                                 } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                    Icons.AutoMirrored.Rounded.Send
+                                },
+                                contentDescription = stringResource(
+                                    if (uiState.isProcessing) R.string.stop_generation_cd else R.string.send_cd
+                                ),
+                                tint = if (uiState.isProcessing) {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimary
                                 }
                             )
                         }
@@ -723,6 +912,9 @@ fun ChatScreen(
 @Composable
 private fun RoleSelectorBar(
     selection: ReasoningSelection,
+    isRoundtableMode: Boolean,
+    roundtableCount: Int,
+    onOpenRoundtable: () -> Unit,
     onSelect: (ReasoningSelection) -> Unit
 ) {
     Surface(color = MaterialTheme.colorScheme.surface) {
@@ -735,7 +927,26 @@ private fun RoleSelectorBar(
                 .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
             FilterChip(
-                selected = selection is ReasoningSelection.Auto,
+                selected = isRoundtableMode,
+                onClick = onOpenRoundtable,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Forum,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = if (roundtableCount >= 2) "Model Chat ($roundtableCount)" else "Model Chat",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                },
+                modifier = Modifier.testTag("role_chip_roundtable")
+            )
+
+            FilterChip(
+                selected = !isRoundtableMode && selection is ReasoningSelection.Auto,
                 onClick = { onSelect(ReasoningSelection.Auto) },
                 leadingIcon = {
                     Icon(
@@ -754,7 +965,7 @@ private fun RoleSelectorBar(
             )
 
             AssistantRole.entries.forEach { role ->
-                val isSelected = selection is ReasoningSelection.Fixed && selection.role == role
+                val isSelected = !isRoundtableMode && selection is ReasoningSelection.Fixed && selection.role == role
                 FilterChip(
                     selected = isSelected,
                     onClick = { onSelect(ReasoningSelection.Fixed(role)) },

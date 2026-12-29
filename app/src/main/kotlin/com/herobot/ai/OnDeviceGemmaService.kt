@@ -65,6 +65,7 @@ class OnDeviceGemmaService(context: Context) {
     private var loadedAccelerator: LocalAccelerator = LocalAccelerator.CPU
     private var loadedTemperature: Double = DEFAULT_TEMPERATURE
     private var loadedTopP: Double = DEFAULT_TOP_P
+    private var loadedSystemInstruction: String = SYSTEM_INSTRUCTION
     private var hasPrimedConversation = false
     private var activeSessionId: String? = null
     private var syncedHistorySize: Int = 0
@@ -124,13 +125,14 @@ class OnDeviceGemmaService(context: Context) {
                     cacheDir = appContext.cacheDir.path
                 )
                 candidateEngine = Engine(config).also { it.initialize() }
-                val conv = createConversation(candidateEngine, temperature, topP)
+                val conv = createConversation(candidateEngine, temperature, topP, SYSTEM_INSTRUCTION)
 
                 engine = candidateEngine
                 conversation = conv
                 loadedAccelerator = candidate
                 loadedTemperature = temperature
                 loadedTopP = topP
+                loadedSystemInstruction = SYSTEM_INSTRUCTION
                 hasPrimedConversation = false
                 activeSessionId = null
                 syncedHistorySize = 0
@@ -159,13 +161,15 @@ class OnDeviceGemmaService(context: Context) {
     private fun createConversation(
         targetEngine: Engine,
         temperature: Double,
-        topP: Double
+        topP: Double,
+        systemInstruction: String = SYSTEM_INSTRUCTION
     ): Conversation {
         val safeTemp = temperature.coerceIn(0.0, 2.0)
         val safeTopP = topP.coerceIn(0.05, 1.0)
+        val safeSystem = systemInstruction.trim().ifEmpty { SYSTEM_INSTRUCTION }
         return targetEngine.createConversation(
             ConversationConfig(
-                systemInstruction = Contents.of(SYSTEM_INSTRUCTION),
+                systemInstruction = Contents.of(safeSystem),
                 samplerConfig = SamplerConfig(
                     topK = DEFAULT_TOP_K,
                     topP = safeTopP,
@@ -185,21 +189,25 @@ class OnDeviceGemmaService(context: Context) {
         temperature: Double = DEFAULT_TEMPERATURE,
         topP: Double = DEFAULT_TOP_P,
         sessionId: String = "default",
-        crossSessionMemories: List<String> = emptyList()
+        crossSessionMemories: List<String> = emptyList(),
+        systemInstructionOverride: String? = null
     ): Flow<OnDeviceStreamEvent> = flow {
+        val resolvedSystem = systemInstructionOverride?.trim()?.takeIf { it.isNotEmpty() } ?: SYSTEM_INSTRUCTION
         val loadResult = mutex.withLock {
             val res = loadModelInternal(modelPath, accelerator, temperature, topP)
             if (res.isSuccess) {
                 val activeEngine = engine
                 val needsRecreate = loadedTemperature != temperature ||
                     loadedTopP != topP ||
+                    loadedSystemInstruction != resolvedSystem ||
                     (activeSessionId != null && activeSessionId != sessionId) ||
                     priorHistory.size < syncedHistorySize
                 if (activeEngine != null && needsRecreate) {
                     conversation?.close()
-                    conversation = createConversation(activeEngine, temperature, topP)
+                    conversation = createConversation(activeEngine, temperature, topP, resolvedSystem)
                     loadedTemperature = temperature
                     loadedTopP = topP
+                    loadedSystemInstruction = resolvedSystem
                     hasPrimedConversation = false
                     syncedHistorySize = 0
                 }
@@ -341,7 +349,7 @@ class OnDeviceGemmaService(context: Context) {
                 hasPrimedConversation = false
                 val activeEngine = engine ?: return@withLock
                 conversation?.close()
-                conversation = createConversation(activeEngine, loadedTemperature, loadedTopP)
+                conversation = createConversation(activeEngine, loadedTemperature, loadedTopP, loadedSystemInstruction)
             }
         }
     }

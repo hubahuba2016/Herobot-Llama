@@ -7,6 +7,7 @@ import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
 import com.herobot.engine.MathEngine
 import com.herobot.engine.NLPHelper
 import com.herobot.model.BotResponse
@@ -103,6 +104,13 @@ sealed interface GeminiStreamEvent {
     ) : GeminiStreamEvent
 
     data class Error(val message: String) : GeminiStreamEvent
+}
+
+sealed interface DirectModelStreamEvent {
+    data class Started(val modelName: String) : DirectModelStreamEvent
+    data class Chunk(val accumulatedText: String, val modelName: String) : DirectModelStreamEvent
+    data class Completed(val fullText: String, val modelName: String) : DirectModelStreamEvent
+    data class Error(val message: String) : DirectModelStreamEvent
 }
 
 object GeminiModelRouter {
@@ -390,12 +398,102 @@ class GeminiChatService {
         emit(GeminiStreamEvent.Error(fallbackExhaustedMsg))
     }.flowOn(Dispatchers.IO)
 
+    fun streamDirectModelTurn(
+        modelName: String,
+        systemInstruction: String,
+        userPrompt: String,
+        temperature: Double = 0.7,
+        topP: Double = 0.9,
+        personalApiKey: String? = null,
+        history: List<ChatTurn> = emptyList()
+    ): Flow<DirectModelStreamEvent> = flow {
+        val resolvedModel = modelName.trim().ifEmpty { AssistantRole.GENERAL.modelName }
+        val trimmedPersonalKey = personalApiKey?.trim()?.takeIf { it.isNotEmpty() }
+        val safeTemp = temperature.coerceIn(0.0, 2.0)
+        val safeTopP = topP.coerceIn(0.05, 1.0)
+        val effectiveSystem = systemInstruction.trim().ifEmpty { AssistantRole.GENERAL.systemInstruction }
+
+        emit(DirectModelStreamEvent.Started(resolvedModel))
+        val accumulatedText = StringBuilder()
+
+        try {
+            withTimeout(TIMEOUT_MILLIS) {
+                if (trimmedPersonalKey != null) {
+                    streamWithPersonalApiKey(
+                        apiKey = trimmedPersonalKey,
+                        modelName = resolvedModel,
+                        systemInstruction = effectiveSystem,
+                        history = history,
+                        userPrompt = userPrompt,
+                        temperature = safeTemp,
+                        topP = safeTopP
+                    ) { chunkText ->
+                        accumulatedText.append(chunkText)
+                        emit(
+                            DirectModelStreamEvent.Chunk(
+                                accumulatedText = accumulatedText.toString(),
+                                modelName = resolvedModel
+                            )
+                        )
+                    }
+                } else {
+                    val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+                        modelName = resolvedModel,
+                        systemInstruction = content(role = "system") {
+                            text(effectiveSystem)
+                        },
+                        generationConfig = generationConfig {
+                            this.temperature = safeTemp.toFloat()
+                            this.topP = safeTopP.toFloat()
+                        }
+                    )
+                    val firebaseHistory: List<Content> = history.map { turn ->
+                        content(role = turn.role) { text(turn.text) }
+                    }
+                    val chat = model.startChat(history = firebaseHistory)
+                    chat.sendMessageStream(userPrompt).collect { chunk ->
+                        val chunkText = chunk.text.orEmpty()
+                        if (chunkText.isNotEmpty()) {
+                            accumulatedText.append(chunkText)
+                            emit(
+                                DirectModelStreamEvent.Chunk(
+                                    accumulatedText = accumulatedText.toString(),
+                                    modelName = resolvedModel
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            val finalText = accumulatedText.toString().trim()
+            if (finalText.isNotEmpty()) {
+                emit(DirectModelStreamEvent.Completed(finalText, resolvedModel))
+            } else {
+                emit(DirectModelStreamEvent.Error("Gemini ($resolvedModel) returned an empty response."))
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Direct Gemini turn timed out on $resolvedModel", e)
+            emit(DirectModelStreamEvent.Error("Model $resolvedModel timed out after 60 seconds."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PersonalApiKeyAuthException) {
+            Log.e(TAG, "Personal Gemini API key rejected on $resolvedModel", e)
+            emit(DirectModelStreamEvent.Error(e.message ?: "Your personal Gemini API key was rejected."))
+        } catch (e: Exception) {
+            Log.e(TAG, "Direct Gemini turn failed on $resolvedModel", e)
+            emit(DirectModelStreamEvent.Error(e.localizedMessage ?: "Failed to generate response from $resolvedModel."))
+        }
+    }.flowOn(Dispatchers.IO)
+
     private suspend fun streamWithPersonalApiKey(
         apiKey: String,
         modelName: String,
         systemInstruction: String,
         history: List<ChatTurn>,
         userPrompt: String,
+        temperature: Double? = null,
+        topP: Double? = null,
         onChunk: suspend (String) -> Unit
     ) {
         val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelName:streamGenerateContent?alt=sse")
@@ -431,6 +529,15 @@ class GeminiChatService {
                     JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
                 )
                 put("contents", contentsArray)
+                if (temperature != null || topP != null) {
+                    put(
+                        "generationConfig",
+                        JSONObject().apply {
+                            if (temperature != null) put("temperature", temperature)
+                            if (topP != null) put("topP", topP)
+                        }
+                    )
+                }
             }.toString()
 
             connection.outputStream.use { out ->

@@ -1,12 +1,18 @@
 package com.herobot
 
 import com.herobot.ai.AssistantRole
+import com.herobot.ai.ConversationStyle
 import com.herobot.ai.GeminiChatService
 import com.herobot.ai.GeminiModelRouter
+import com.herobot.ai.MultiModelConversationOrchestrator
 import com.herobot.ai.ReasoningSelection
+import com.herobot.ai.RoundtableTranscriptEntry
 import com.herobot.data.local.ConversationHistoryRepository
 import com.herobot.data.local.ConversationMessageEntity
 import com.herobot.data.local.CrossSessionMessageRow
+import com.herobot.data.local.ManagedModelEntity
+import com.herobot.data.local.ManagedModelStatus
+import com.herobot.data.local.ModelProvider
 import com.herobot.engine.ChatbotEngine
 import com.herobot.engine.MathEngine
 import com.herobot.engine.NLPHelper
@@ -318,5 +324,88 @@ class HeroBotEngineTest {
 
         val systemMsg = payload.getJSONArray("messages").getJSONObject(0).getString("content")
         assertTrue(systemMsg.contains("My name is Budi"))
+    }
+
+    @Test
+    fun ollamaTagsEndpointAndInstalledModelsParsingWork() {
+        assertEquals(
+            "http://localhost:11434/api/tags",
+            OllamaClient.resolveTagsEndpoint("http://localhost:11434/api/chat")
+        )
+        val raw = """
+            {
+              "models": [
+                {"name": "gemma3:1b"},
+                {"name": "llama3.2:3b"},
+                {"name": "gemma3:1b"},
+                {"name": "  "}
+              ]
+            }
+        """.trimIndent()
+        val parsed = OllamaClient.parseInstalledModelsJson(raw)
+        assertEquals(listOf("gemma3:1b", "llama3.2:3b"), parsed)
+        assertTrue(OllamaClient.parseInstalledModelsJson("invalid json").isEmpty())
+    }
+
+    @Test
+    fun managedModelEntityComputesSuccessRateAndEnums() {
+        val empty = ManagedModelEntity(
+            id = "ollama:gemma3:1b",
+            displayName = "Ollama Gemma 3 1B",
+            modelIdentifier = "gemma3:1b",
+            provider = ModelProvider.OLLAMA.name,
+            roleTag = "Local Server",
+            systemPrompt = "Helpful",
+            status = ManagedModelStatus.READY.name
+        )
+        assertNull(empty.successRatePercent())
+        assertEquals(ModelProvider.OLLAMA, empty.providerEnum())
+        assertEquals(ManagedModelStatus.READY, empty.statusEnum())
+
+        val tracked = empty.copy(requestCount = 4, successCount = 3)
+        assertEquals(75, tracked.successRatePercent())
+    }
+
+    @Test
+    fun roundtablePromptIncludesAttributedTranscriptFromEarlierModels() {
+        val analyst = ManagedModelEntity(
+            id = "gemini:gemini-4-carbon",
+            displayName = "Gemini Deep Reasoner",
+            modelIdentifier = "gemini-4-carbon",
+            provider = ModelProvider.GEMINI.name,
+            roleTag = "Analyst",
+            systemPrompt = "Analyze carefully."
+        )
+        val prompt = MultiModelConversationOrchestrator.buildTurnPrompt(
+            topic = "Should we pick Kotlin or Rust for a CLI tool?",
+            participant = analyst,
+            style = ConversationStyle.DEBATE,
+            round = 1,
+            totalRounds = 2,
+            transcript = listOf(
+                RoundtableTranscriptEntry(
+                    speakerName = "Ollama Gemma 3 1B",
+                    modelId = "gemma3:1b",
+                    providerLabel = "Ollama",
+                    text = "Rust compiles to a tiny static binary with instant startup."
+                )
+            )
+        )
+        assertTrue(prompt.contains("Should we pick Kotlin or Rust"))
+        assertTrue(prompt.contains("Ollama Gemma 3 1B | gemma3:1b"))
+        assertTrue(prompt.contains("tiny static binary"))
+        assertTrue(prompt.contains("Debate"))
+
+        val synthesis = MultiModelConversationOrchestrator.buildConsensusPrompt(
+            topic = "CLI language",
+            style = ConversationStyle.DEBATE,
+            transcript = listOf(
+                RoundtableTranscriptEntry("A", "m1", "Gemini Cloud", "Point one"),
+                RoundtableTranscriptEntry("B", "m2", "Ollama", "Point two")
+            )
+        )
+        assertTrue(synthesis.contains("[A | m1]"))
+        assertTrue(synthesis.contains("[B | m2]"))
+        assertTrue(synthesis.contains("Recommended conclusion"))
     }
 }

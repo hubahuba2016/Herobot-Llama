@@ -18,6 +18,22 @@ class ConversationHistoryRepository(
     fun observeSessionMessages(userId: String, sessionId: String): Flow<List<ConversationMessageEntity>> =
         dao.observeMessagesForSession(userId, sessionId)
 
+    fun observeTotalMessageCount(userId: String): Flow<Int> =
+        dao.observeTotalMessageCount(userId)
+
+    suspend fun getMessagesForSessionOnce(userId: String, sessionId: String): List<ConversationMessageEntity> =
+        dao.getMessagesForSessionOnce(userId, sessionId)
+
+    suspend fun searchMessagesAcrossRooms(
+        userId: String,
+        query: String,
+        limit: Int = 80
+    ): List<CrossSessionMessageRow> {
+        val cleaned = query.trim()
+        if (cleaned.isEmpty()) return emptyList()
+        return dao.searchMessagesAcrossRooms(userId, cleaned, limit)
+    }
+
     suspend fun getOrCreateDefaultSession(userId: String): String {
         val latest = dao.getLatestSession(userId)
         if (latest != null) return latest.id

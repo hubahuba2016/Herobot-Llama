@@ -6,20 +6,28 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.herobot.ai.AssistantRole
+import com.herobot.ai.ConversationStyle
 import com.herobot.ai.GeminiChatService
 import com.herobot.ai.GeminiModelRouter
 import com.herobot.ai.GeminiStreamEvent
 import com.herobot.ai.LocalAccelerator
 import com.herobot.ai.LocalModelManager
 import com.herobot.ai.LocalModelStatus
+import com.herobot.ai.ModelManagerRepository
+import com.herobot.ai.MultiModelConversationOrchestrator
 import com.herobot.ai.OnDeviceEngineState
 import com.herobot.ai.OnDeviceGemmaService
 import com.herobot.ai.OnDeviceStreamEvent
 import com.herobot.ai.ReasoningSelection
+import com.herobot.ai.RoundtableTurnEvent
 import com.herobot.data.DBHelper
 import com.herobot.data.UserApiKeyStore
 import com.herobot.data.local.ConversationHistoryRepository
+import com.herobot.data.local.ConversationMessageEntity
 import com.herobot.data.local.ConversationSessionSummary
+import com.herobot.data.local.CrossSessionMessageRow
+import com.herobot.data.local.ManagedModelEntity
+import com.herobot.data.local.ModelProvider
 import com.herobot.data.remote.UserChatRepository
 import com.herobot.engine.ChatbotEngine
 import com.herobot.engine.MathEngine
@@ -33,6 +41,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -42,6 +51,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,8 +74,28 @@ data class ChatUiState(
     val showParametersDialog: Boolean = false,
     val showAccountDialog: Boolean = false,
     val showHistoryDialog: Boolean = false,
+    val showModelManagerDialog: Boolean = false,
+    val showRoundtableDialog: Boolean = false,
     val activeSessionId: String? = null,
     val savedSessions: List<ConversationSessionSummary> = emptyList(),
+    val totalRoomMessageCount: Int = 0,
+    val historySearchQuery: String = "",
+    val historySearchResults: List<CrossSessionMessageRow> = emptyList(),
+    val isHistorySearching: Boolean = false,
+    val previewSessionId: String? = null,
+    val previewSessionTitle: String? = null,
+    val previewSessionMessages: List<ConversationMessageEntity> = emptyList(),
+    val isLoadingPreview: Boolean = false,
+    val managedModels: List<ManagedModelEntity> = emptyList(),
+    val isSyncingOllama: Boolean = false,
+    val pingingModelId: String? = null,
+    val modelManagerStatusMessage: String? = null,
+    val isRoundtableMode: Boolean = false,
+    val isRoundtableRunning: Boolean = false,
+    val roundtableStatusText: String? = null,
+    val roundtableStyle: ConversationStyle = ConversationStyle.COLLABORATIVE,
+    val roundtableRounds: Int = 1,
+    val roundtableIncludeConsensus: Boolean = true,
     val parameters: Map<String, String> = emptyMap(),
     val userDisplayName: String = "HeroBot User",
     val userEmail: String? = null,
@@ -83,6 +113,7 @@ class ChatViewModel(
     private val localEngine: ChatbotEngine,
     private val userRepository: UserChatRepository,
     private val conversationRepository: ConversationHistoryRepository,
+    private val modelManagerRepository: ModelManagerRepository,
     private val apiKeyStore: UserApiKeyStore,
     private val localModelManager: LocalModelManager,
     private val onDeviceGemmaService: OnDeviceGemmaService,
@@ -93,8 +124,15 @@ class ChatViewModel(
 ) : ViewModel() {
 
     private val geminiService = GeminiChatService()
+    private val roundtableOrchestrator = MultiModelConversationOrchestrator(
+        geminiChatService = geminiService,
+        onDeviceGemmaService = onDeviceGemmaService,
+        localModelManager = localModelManager,
+        modelManagerRepository = modelManagerRepository
+    )
 
     private var activeGenerationJob: Job? = null
+    private var historySearchJob: Job? = null
     private val _activeSessionId = MutableStateFlow<String?>(null)
     private var persistedMessages: List<ChatMessage> = emptyList()
     private var pendingUserMessage: ChatMessage? = null
@@ -168,8 +206,49 @@ class ChatViewModel(
 
         observeLocalSessions()
         observeActiveSessionMessages()
+        observeTotalMessageCount()
+        observeModelRegistry()
         observeUserMessages()
         observeUserLearnedQa()
+    }
+
+    private fun observeModelRegistry() {
+        viewModelScope.launch {
+            val defaultOllama = withContext(Dispatchers.IO) {
+                localEngine.getParameters()[DBHelper.KEY_OLLAMA_URL]
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: OllamaClient.DEFAULT_ENDPOINT_URL
+            }
+            modelManagerRepository.ensureSeeded(defaultOllama)
+            launch {
+                modelManagerRepository.observeAndSyncLocalModelStatus()
+            }
+            modelManagerRepository.models
+                .retryWhen { cause, attempt ->
+                    if (cause is CancellationException) throw cause
+                    Log.w(TAG, "Retrying model registry observation (attempt $attempt)", cause)
+                    delay(500L)
+                    attempt < 5
+                }
+                .collect { models ->
+                    _uiState.update { it.copy(managedModels = models) }
+                }
+        }
+    }
+
+    private fun observeTotalMessageCount() {
+        viewModelScope.launch {
+            conversationRepository.observeTotalMessageCount(currentUserId)
+                .retryWhen { cause, attempt ->
+                    if (cause is CancellationException) throw cause
+                    delay(500L)
+                    attempt < 5
+                }
+                .collect { total ->
+                    _uiState.update { it.copy(totalRoomMessageCount = total) }
+                }
+        }
     }
 
     private fun observeLocalSessions() {
@@ -180,8 +259,11 @@ class ChatViewModel(
                 _uiState.update { it.copy(activeSessionId = initialSessionId) }
             }
             conversationRepository.observeSessions(currentUserId)
-                .catch { err ->
-                    Log.w(TAG, "Error observing Room sessions", err)
+                .retryWhen { cause, attempt ->
+                    if (cause is CancellationException) throw cause
+                    Log.w(TAG, "Error observing Room sessions, retrying", cause)
+                    delay(500L)
+                    attempt < 5
                 }
                 .collect { sessions ->
                     _uiState.update { it.copy(savedSessions = sessions) }
@@ -196,8 +278,11 @@ class ChatViewModel(
                 .flatMapLatest { sessionId ->
                     conversationRepository.observeSessionMessages(currentUserId, sessionId)
                 }
-                .catch { err ->
-                    Log.w(TAG, "Error observing Room messages", err)
+                .retryWhen { cause, attempt ->
+                    if (cause is CancellationException) throw cause
+                    Log.w(TAG, "Error observing Room messages, retrying", cause)
+                    delay(500L)
+                    attempt < 5
                 }
                 .collect { entities ->
                     persistedMessages = entities.map { it.toChatMessage() }
@@ -339,7 +424,9 @@ class ChatViewModel(
             }
         }
 
-        if (stateSnapshot.useGeminiReasoning) {
+        if (stateSnapshot.isRoundtableMode) {
+            startRoundtableConversation(trimmed, appendUserMessage = appendUserMessage)
+        } else if (stateSnapshot.useGeminiReasoning) {
             sendGeminiMessage(
                 prompt = trimmed,
                 selection = stateSnapshot.reasoningSelection,
@@ -348,6 +435,199 @@ class ChatViewModel(
         } else {
             sendLocalEngineMessage(trimmed)
         }
+    }
+
+    fun startRoundtableConversation(topic: String, appendUserMessage: Boolean = true) {
+        val trimmed = topic.trim()
+        if (trimmed.isEmpty() || _uiState.value.isProcessing) return
+
+        val participants = _uiState.value.managedModels
+            .filter { it.enabled && it.inRoundtable }
+        if (participants.size < 2) {
+            _toastEvents.tryEmit("Select at least 2 enabled models in Multi-Model Chat.")
+            _uiState.update { it.copy(showRoundtableDialog = true) }
+            return
+        }
+
+        if (appendUserMessage && pendingUserMessage == null) {
+            val userMsg = ChatMessage(text = trimmed, type = ChatMessage.Type.USER)
+            pendingUserMessage = userMsg
+            refreshVisibleMessages()
+            viewModelScope.launch {
+                persistMessage("u_${userMsg.timestampMillis}_${userMsg.id}", userMsg)
+            }
+        }
+
+        val stateSnapshot = _uiState.value
+        val defaultOllamaUrl = stateSnapshot.parameters[DBHelper.KEY_OLLAMA_URL]
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: OllamaClient.DEFAULT_ENDPOINT_URL
+        val priorContext = buildCurrentSessionPriorMessages(excludeTrailingUserPrompt = trimmed)
+            .takeLast(6)
+            .joinToString("\n") { msg ->
+                val who = if (msg.type == ChatMessage.Type.USER) "User" else (msg.roleTitle ?: "Assistant")
+                "$who: ${msg.text.take(240)}"
+            }
+
+        _uiState.update {
+            it.copy(
+                isProcessing = true,
+                isRoundtableRunning = true,
+                roundtableStatusText = "Starting multi-model conversation (${participants.size} models)…",
+                errorMessage = null,
+                lastFailedPrompt = null
+            )
+        }
+
+        activeGenerationJob?.cancel()
+        activeGenerationJob = viewModelScope.launch {
+            val crossSessionMemories = loadCrossSessionMemoriesIfEnabled(trimmed)
+            val activeSid = _activeSessionId.value ?: "roundtable"
+            try {
+                roundtableOrchestrator.runConversation(
+                    topic = trimmed,
+                    participants = participants,
+                    style = stateSnapshot.roundtableStyle,
+                    rounds = stateSnapshot.roundtableRounds,
+                    includeConsensus = stateSnapshot.roundtableIncludeConsensus,
+                    priorSessionContext = priorContext,
+                    crossSessionMemories = crossSessionMemories,
+                    personalApiKey = stateSnapshot.personalApiKey.takeIf { it.isNotBlank() },
+                    defaultOllamaEndpoint = defaultOllamaUrl,
+                    localAccelerator = stateSnapshot.localAccelerator,
+                    sessionId = activeSid
+                ).collect { event ->
+                    when (event) {
+                        is RoundtableTurnEvent.TurnStarted -> {
+                            val rolePrefix = if (event.isSynthesis) "Synthesis" else "Roundtable R${event.round}"
+                            val source = when (event.participant.providerEnum()) {
+                                ModelProvider.GEMINI -> BotResponse.Source.GEMINI
+                                ModelProvider.ON_DEVICE, ModelProvider.OLLAMA -> BotResponse.Source.LLM
+                            }
+                            streamingBotMessage = ChatMessage(
+                                text = "",
+                                type = ChatMessage.Type.BOT,
+                                source = source,
+                                modelId = event.participant.modelIdentifier,
+                                roleTitle = "$rolePrefix • ${event.participant.displayName}",
+                                isStreaming = true
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    activeModelName = event.participant.modelIdentifier,
+                                    roundtableStatusText = if (event.isSynthesis) {
+                                        "Synthesizing consensus via ${event.participant.displayName}…"
+                                    } else {
+                                        "Round ${event.round} (${event.turnIndex + 1}/${event.totalTurns}): ${event.participant.displayName}…"
+                                    }
+                                )
+                            }
+                            refreshVisibleMessages()
+                        }
+
+                        is RoundtableTurnEvent.TurnChunk -> {
+                            streamingBotMessage = streamingBotMessage?.copy(
+                                text = event.accumulatedText,
+                                isStreaming = true
+                            )
+                            refreshVisibleMessages()
+                        }
+
+                        is RoundtableTurnEvent.TurnCompleted -> {
+                            val base = streamingBotMessage ?: ChatMessage(
+                                text = event.fullText,
+                                type = ChatMessage.Type.BOT,
+                                source = BotResponse.Source.GEMINI,
+                                modelId = event.participant.modelIdentifier,
+                                roleTitle = if (event.isSynthesis) {
+                                    "Synthesis • ${event.participant.displayName}"
+                                } else {
+                                    "Roundtable • ${event.participant.displayName}"
+                                }
+                            )
+                            val completed = base.copy(text = event.fullText, isStreaming = false)
+                            streamingBotMessage = null
+                            val docId = "rt_${completed.timestampMillis}_${event.turnIndex}_${completed.id}"
+                            persistMessage(docId, completed)
+                            refreshVisibleMessages()
+                        }
+
+                        is RoundtableTurnEvent.TurnError -> {
+                            streamingBotMessage = null
+                            val errorMsg = ChatMessage(
+                                text = "${event.participant.displayName} could not reply: ${event.message}",
+                                type = ChatMessage.Type.BOT,
+                                source = BotResponse.Source.SYSTEM,
+                                modelId = event.participant.modelIdentifier,
+                                roleTitle = "Roundtable Notice"
+                            )
+                            persistMessage("rte_${errorMsg.timestampMillis}_${event.turnIndex}_${errorMsg.id}", errorMsg)
+                            refreshVisibleMessages()
+                        }
+
+                        is RoundtableTurnEvent.RoundtableCompleted -> {
+                            streamingBotMessage = null
+                            _uiState.update {
+                                it.copy(
+                                    isProcessing = false,
+                                    isRoundtableRunning = false,
+                                    roundtableStatusText = null
+                                )
+                            }
+                            refreshVisibleMessages()
+                            if (event.completedTurns == 0 && event.failedTurns > 0) {
+                                _uiState.update {
+                                    it.copy(errorMessage = "None of the selected models responded. Check Model Manager status.")
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                streamingBotMessage = null
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        isRoundtableRunning = false,
+                        roundtableStatusText = null
+                    )
+                }
+                refreshVisibleMessages()
+                throw e
+            } catch (e: Exception) {
+                streamingBotMessage = null
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        isRoundtableRunning = false,
+                        roundtableStatusText = null,
+                        errorMessage = e.localizedMessage ?: "Multi-model conversation failed."
+                    )
+                }
+                refreshVisibleMessages()
+            }
+        }
+    }
+
+    fun stopGeneration() {
+        activeGenerationJob?.cancel()
+        activeGenerationJob = null
+        val partial = streamingBotMessage?.takeIf { it.text.isNotBlank() }?.copy(isStreaming = false)
+        streamingBotMessage = null
+        _uiState.update {
+            it.copy(
+                isProcessing = false,
+                isRoundtableRunning = false,
+                roundtableStatusText = null,
+                isUsingOllamaFallback = false,
+                isUsingOnDeviceGemma = false
+            )
+        }
+        if (partial != null) {
+            viewModelScope.launch {
+                persistMessage("b_${partial.timestampMillis}_${partial.id}", partial)
+            }
+        }
+        refreshVisibleMessages()
     }
 
     private fun sendGeminiMessage(
@@ -391,6 +671,7 @@ class ChatViewModel(
                 buildCurrentSessionPriorMessages(excludeTrailingUserPrompt = prompt)
             )
 
+            val requestStartedAt = System.currentTimeMillis()
             geminiService.sendMessageStream(
                 userPrompt = prompt,
                 selection = selection,
@@ -430,6 +711,13 @@ class ChatViewModel(
                     }
 
                     is GeminiStreamEvent.Completed -> {
+                        val latencyMs = (System.currentTimeMillis() - requestStartedAt).coerceAtLeast(1L)
+                        modelManagerRepository.recordGeminiUsageByModelName(
+                            modelName = event.modelName,
+                            latencyMs = latencyMs,
+                            success = true,
+                            errorMessage = null
+                        )
                         val completedMsg = (streamingBotMessage ?: placeholderBotMessage).copy(
                             text = event.fullText,
                             modelId = event.modelName,
@@ -459,6 +747,14 @@ class ChatViewModel(
                     }
 
                     is GeminiStreamEvent.Error -> {
+                        val latencyMs = (System.currentTimeMillis() - requestStartedAt).coerceAtLeast(1L)
+                        val failedModel = streamingBotMessage?.modelId ?: _uiState.value.activeModelName
+                        modelManagerRepository.recordGeminiUsageByModelName(
+                            modelName = failedModel,
+                            latencyMs = latencyMs,
+                            success = false,
+                            errorMessage = event.message
+                        )
                         val partial = streamingBotMessage?.takeIf { it.text.isNotBlank() }?.copy(
                             isStreaming = false
                         )
@@ -561,6 +857,7 @@ class ChatViewModel(
         refreshVisibleMessages()
 
         var succeeded = false
+        val startedAt = System.currentTimeMillis()
         onDeviceGemmaService.sendMessageStream(
             modelPath = modelPath,
             accelerator = accelerator,
@@ -602,6 +899,13 @@ class ChatViewModel(
                 }
 
                 is OnDeviceStreamEvent.Completed -> {
+                    val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                    modelManagerRepository.recordInferenceResult(
+                        id = ModelManagerRepository.ON_DEVICE_MODEL_ID,
+                        latencyMs = latencyMs,
+                        success = true,
+                        errorMessage = null
+                    )
                     val completedMsg = (streamingBotMessage ?: placeholderBotMessage).copy(
                         text = event.fullText,
                         source = BotResponse.Source.LLM,
@@ -633,6 +937,13 @@ class ChatViewModel(
                 }
 
                 is OnDeviceStreamEvent.Error -> {
+                    val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                    modelManagerRepository.recordInferenceResult(
+                        id = ModelManagerRepository.ON_DEVICE_MODEL_ID,
+                        latencyMs = latencyMs,
+                        success = false,
+                        errorMessage = event.message
+                    )
                     Log.w(TAG, "On-device Gemma 3 1B failed: ${event.message}")
                     val partial = streamingBotMessage?.takeIf { it.text.isNotBlank() }?.copy(
                         isStreaming = false
@@ -708,6 +1019,7 @@ class ChatViewModel(
         }
         refreshVisibleMessages()
 
+        val startedAt = System.currentTimeMillis()
         OllamaClient.streamChat(
             userPrompt = prompt,
             history = historySnapshot,
@@ -747,6 +1059,13 @@ class ChatViewModel(
                 }
 
                 is OllamaStreamEvent.Completed -> {
+                    val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                    modelManagerRepository.recordOllamaUsageByModelName(
+                        modelName = ollamaEvent.modelName,
+                        latencyMs = latencyMs,
+                        success = true,
+                        errorMessage = null
+                    )
                     val completedMsg = (streamingBotMessage ?: placeholderBotMessage).copy(
                         text = ollamaEvent.fullText,
                         source = BotResponse.Source.LLM,
@@ -777,6 +1096,13 @@ class ChatViewModel(
                 }
 
                 is OllamaStreamEvent.Error -> {
+                    val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                    modelManagerRepository.recordOllamaUsageByModelName(
+                        modelName = ollamaModel,
+                        latencyMs = latencyMs,
+                        success = false,
+                        errorMessage = ollamaEvent.message
+                    )
                     val partialOllama = streamingBotMessage?.takeIf { it.text.isNotBlank() }?.copy(
                         isStreaming = false
                     )
@@ -1133,32 +1459,313 @@ class ChatViewModel(
     }
 
     fun openHistoryDialog() {
-        _uiState.update { it.copy(showHistoryDialog = true) }
+        _uiState.update {
+            it.copy(
+                showHistoryDialog = true,
+                previewSessionId = null,
+                previewSessionTitle = null,
+                previewSessionMessages = emptyList()
+            )
+        }
     }
 
     fun dismissHistoryDialog() {
-        _uiState.update { it.copy(showHistoryDialog = false) }
+        historySearchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                showHistoryDialog = false,
+                historySearchQuery = "",
+                historySearchResults = emptyList(),
+                isHistorySearching = false,
+                previewSessionId = null,
+                previewSessionTitle = null,
+                previewSessionMessages = emptyList(),
+                isLoadingPreview = false
+            )
+        }
+    }
+
+    fun updateHistorySearchQuery(query: String) {
+        _uiState.update { it.copy(historySearchQuery = query) }
+        historySearchJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(historySearchResults = emptyList(), isHistorySearching = false) }
+            return
+        }
+        historySearchJob = viewModelScope.launch {
+            _uiState.update { it.copy(isHistorySearching = true) }
+            delay(180L)
+            val results = withContext(Dispatchers.IO) {
+                conversationRepository.searchMessagesAcrossRooms(currentUserId, trimmed)
+            }
+            _uiState.update {
+                it.copy(
+                    historySearchResults = results,
+                    isHistorySearching = false
+                )
+            }
+        }
+    }
+
+    fun previewRoomTranscript(sessionId: String) {
+        val roomTitle = _uiState.value.savedSessions
+            .firstOrNull { it.session.id == sessionId }
+            ?.session?.title
+            ?: "Room Transcript"
+        _uiState.update {
+            it.copy(
+                previewSessionId = sessionId,
+                previewSessionTitle = roomTitle,
+                previewSessionMessages = emptyList(),
+                isLoadingPreview = true
+            )
+        }
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                conversationRepository.getMessagesForSessionOnce(currentUserId, sessionId)
+            }
+            _uiState.update {
+                if (it.previewSessionId == sessionId) {
+                    it.copy(previewSessionMessages = loaded, isLoadingPreview = false)
+                } else {
+                    it
+                }
+            }
+        }
+    }
+
+    fun closeRoomTranscriptPreview() {
+        _uiState.update {
+            it.copy(
+                previewSessionId = null,
+                previewSessionTitle = null,
+                previewSessionMessages = emptyList(),
+                isLoadingPreview = false
+            )
+        }
+    }
+
+    fun openModelManagerDialog() {
+        _uiState.update {
+            it.copy(
+                showModelManagerDialog = true,
+                modelManagerStatusMessage = null
+            )
+        }
+    }
+
+    fun dismissModelManagerDialog() {
+        _uiState.update {
+            it.copy(
+                showModelManagerDialog = false,
+                modelManagerStatusMessage = null
+            )
+        }
+    }
+
+    fun openRoundtableDialog() {
+        _uiState.update { it.copy(showRoundtableDialog = true) }
+    }
+
+    fun dismissRoundtableDialog() {
+        _uiState.update { it.copy(showRoundtableDialog = false) }
+    }
+
+    fun setRoundtableMode(enabled: Boolean) {
+        _uiState.update { it.copy(isRoundtableMode = enabled) }
+    }
+
+    fun setRoundtableStyle(style: ConversationStyle) {
+        _uiState.update { it.copy(roundtableStyle = style) }
+    }
+
+    fun setRoundtableRounds(rounds: Int) {
+        _uiState.update { it.copy(roundtableRounds = rounds.coerceIn(1, 2)) }
+    }
+
+    fun setRoundtableIncludeConsensus(include: Boolean) {
+        _uiState.update { it.copy(roundtableIncludeConsensus = include) }
+    }
+
+    fun setModelEnabled(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            modelManagerRepository.setEnabled(id, enabled)
+        }
+    }
+
+    fun setModelInRoundtable(id: String, included: Boolean) {
+        viewModelScope.launch {
+            modelManagerRepository.setInRoundtable(id, included)
+        }
+    }
+
+    fun moveModelPriorityUp(id: String) {
+        viewModelScope.launch {
+            modelManagerRepository.movePriorityUp(id)
+        }
+    }
+
+    fun moveModelPriorityDown(id: String) {
+        viewModelScope.launch {
+            modelManagerRepository.movePriorityDown(id)
+        }
+    }
+
+    fun updateModelConfig(
+        id: String,
+        displayName: String,
+        roleTag: String,
+        systemPrompt: String,
+        temperature: Double,
+        topP: Double,
+        endpointUrl: String?
+    ) {
+        viewModelScope.launch {
+            modelManagerRepository.updateModelConfig(
+                id = id,
+                displayName = displayName,
+                roleTag = roleTag,
+                systemPrompt = systemPrompt,
+                temperature = temperature,
+                topP = topP,
+                endpointUrl = endpointUrl
+            )
+            _uiState.update { it.copy(modelManagerStatusMessage = "Saved configuration for $displayName.") }
+        }
+    }
+
+    fun addCustomModel(
+        provider: ModelProvider,
+        modelIdentifier: String,
+        displayName: String,
+        roleTag: String,
+        systemPrompt: String,
+        endpointUrl: String?
+    ) {
+        viewModelScope.launch {
+            val result = modelManagerRepository.addCustomModel(
+                provider = provider,
+                modelIdentifier = modelIdentifier,
+                displayName = displayName,
+                roleTag = roleTag,
+                systemPrompt = systemPrompt,
+                endpointUrl = endpointUrl
+            )
+            result.onSuccess { added ->
+                _uiState.update {
+                    it.copy(modelManagerStatusMessage = "Registered ${added.displayName} (${added.modelIdentifier}).")
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(modelManagerStatusMessage = err.localizedMessage ?: "Failed to add model.")
+                }
+            }
+        }
+    }
+
+    fun deleteCustomModel(id: String) {
+        viewModelScope.launch {
+            val deleted = modelManagerRepository.deleteCustomModel(id)
+            if (deleted) {
+                _uiState.update { it.copy(modelManagerStatusMessage = "Removed custom model.") }
+            }
+        }
+    }
+
+    fun syncOllamaModels(endpointUrl: String) {
+        val cleanedUrl = OllamaClient.resolveBaseUrl(endpointUrl)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSyncingOllama = true,
+                    modelManagerStatusMessage = "Syncing models from $cleanedUrl…"
+                )
+            }
+            updateParameter(DBHelper.KEY_OLLAMA_URL, cleanedUrl)
+            val result = modelManagerRepository.syncOllamaModels(cleanedUrl)
+            result.onSuccess { count ->
+                _uiState.update {
+                    it.copy(
+                        isSyncingOllama = false,
+                        modelManagerStatusMessage = if (count == 0) {
+                            "Connected to Ollama, but no pulled models were found."
+                        } else {
+                            "Synced $count installed Ollama model${if (count == 1) "" else "s"} from $cleanedUrl."
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isSyncingOllama = false,
+                        modelManagerStatusMessage = err.localizedMessage ?: "Ollama sync failed."
+                    )
+                }
+            }
+        }
+    }
+
+    fun pingModel(model: ManagedModelEntity) {
+        viewModelScope.launch {
+            val defaultOllama = _uiState.value.parameters[DBHelper.KEY_OLLAMA_URL]
+                ?.trim()?.takeIf { it.isNotEmpty() } ?: OllamaClient.DEFAULT_ENDPOINT_URL
+            val apiKey = _uiState.value.personalApiKey.takeIf { it.isNotBlank() }
+            _uiState.update {
+                it.copy(
+                    pingingModelId = model.id,
+                    modelManagerStatusMessage = "Checking ${model.displayName}…"
+                )
+            }
+            val result = modelManagerRepository.pingModel(
+                model = model,
+                defaultOllamaEndpoint = defaultOllama,
+                personalApiKey = apiKey,
+                geminiChatService = geminiService
+            )
+            result.onSuccess { okMsg ->
+                _uiState.update {
+                    it.copy(pingingModelId = null, modelManagerStatusMessage = okMsg)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        pingingModelId = null,
+                        modelManagerStatusMessage = err.localizedMessage ?: "Health check failed."
+                    )
+                }
+            }
+        }
     }
 
     fun selectSession(sessionId: String) {
-        if (sessionId == _activeSessionId.value) return
         activeGenerationJob?.cancel()
         streamingBotMessage = null
         pendingUserMessage = null
-        persistedMessages = emptyList()
         geminiService.clearHistory()
         onDeviceGemmaService.resetConversation()
         _activeSessionId.value = sessionId
         _uiState.update {
             it.copy(
                 activeSessionId = sessionId,
-                messages = emptyList(),
                 isProcessing = false,
+                isRoundtableRunning = false,
+                roundtableStatusText = null,
                 isUsingOllamaFallback = false,
                 isUsingOnDeviceGemma = false,
                 errorMessage = null,
                 lastFailedPrompt = null
             )
+        }
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                conversationRepository.getMessagesForSessionOnce(currentUserId, sessionId)
+            }
+            if (_activeSessionId.value == sessionId) {
+                persistedMessages = loaded.map { it.toChatMessage() }
+                geminiService.restoreHistory(persistedMessages)
+                refreshVisibleMessages()
+            }
         }
     }
 
