@@ -29,6 +29,36 @@ sealed interface OllamaStreamEvent {
     data class Error(val message: String) : OllamaStreamEvent
 }
 
+data class OllamaServerHealth(
+    val baseUrl: String,
+    val version: String,
+    val installedModels: List<String>
+)
+
+data class OllamaPullProgress(
+    val status: String,
+    val completedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val error: String? = null
+) {
+    fun progressFraction(): Float? {
+        if (totalBytes <= 0L) return null
+        return (completedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+    }
+}
+
+sealed interface OllamaPullEvent {
+    data class Progress(
+        val modelName: String,
+        val status: String,
+        val completedBytes: Long,
+        val totalBytes: Long
+    ) : OllamaPullEvent
+
+    data class Completed(val modelName: String) : OllamaPullEvent
+    data class Error(val message: String) : OllamaPullEvent
+}
+
 /**
  * Client for communicating with a local or LAN Ollama server (default model: gemma3:1b).
  */
@@ -65,6 +95,216 @@ object OllamaClient {
 
     fun resolveTagsEndpoint(endpointUrl: String): String =
         "${resolveBaseUrl(endpointUrl)}/api/tags"
+
+    fun resolveVersionEndpoint(endpointUrl: String): String =
+        "${resolveBaseUrl(endpointUrl)}/api/version"
+
+    fun resolvePullEndpoint(endpointUrl: String): String =
+        "${resolveBaseUrl(endpointUrl)}/api/pull"
+
+    fun resolveDeleteEndpoint(endpointUrl: String): String =
+        "${resolveBaseUrl(endpointUrl)}/api/delete"
+
+    fun parsePullProgressJson(rawLine: String): OllamaPullProgress? {
+        if (rawLine.isBlank()) return null
+        return try {
+            val obj = JSONObject(rawLine)
+            val err = obj.optString("error", "").trim().takeIf { it.isNotEmpty() }
+            if (err != null) {
+                OllamaPullProgress(status = "Error", error = err)
+            } else {
+                OllamaPullProgress(
+                    status = obj.optString("status", "Working…").trim().ifEmpty { "Working…" },
+                    completedBytes = obj.optLong("completed", 0L).coerceAtLeast(0L),
+                    totalBytes = obj.optLong("total", 0L).coerceAtLeast(0L)
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun checkServerHealth(endpointUrl: String = DEFAULT_ENDPOINT_URL): Result<OllamaServerHealth> {
+        val baseUrl = resolveBaseUrl(endpointUrl)
+        val versionUrl = resolveVersionEndpoint(baseUrl)
+        var version = "unknown"
+        var versionConn: HttpURLConnection? = null
+        try {
+            val url = URI.create(versionUrl).toURL()
+            versionConn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 8_000
+            }
+            val code = versionConn.responseCode
+            if (code in 200..299) {
+                val body = versionConn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                version = JSONObject(body).optString("version", "unknown").trim().ifEmpty { "unknown" }
+            }
+        } catch (e: Exception) {
+            val message = when (e) {
+                is ConnectException, is UnknownHostException ->
+                    "Ollama is not reachable at $baseUrl. Start Ollama on this device (or use your PC's LAN IP)."
+                is SocketTimeoutException ->
+                    "Timed out connecting to Ollama at $baseUrl."
+                else -> e.localizedMessage ?: "Failed to connect to Ollama at $baseUrl."
+            }
+            return Result.failure(IllegalStateException(message, e))
+        } finally {
+            versionConn?.disconnect()
+        }
+
+        val modelsResult = fetchInstalledModels(baseUrl)
+        if (modelsResult.isFailure) {
+            return Result.failure(
+                modelsResult.exceptionOrNull()
+                    ?: IllegalStateException("Ollama responded on $baseUrl, but /api/tags failed.")
+            )
+        }
+        return Result.success(
+            OllamaServerHealth(
+                baseUrl = baseUrl,
+                version = version,
+                installedModels = modelsResult.getOrNull().orEmpty()
+            )
+        )
+    }
+
+    fun pullModelStream(
+        model: String,
+        endpointUrl: String = DEFAULT_ENDPOINT_URL
+    ): Flow<OllamaPullEvent> = flow {
+        val resolvedModel = model.trim()
+        if (resolvedModel.isEmpty()) {
+            emit(OllamaPullEvent.Error("Enter an Ollama model name (for example: gemma3:1b)."))
+            return@flow
+        }
+        val pullUrl = resolvePullEndpoint(endpointUrl)
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URI.create(pullUrl).toURL()
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                doOutput = true
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 300_000
+            }
+            val payload = JSONObject().apply {
+                put("name", resolvedModel)
+                put("stream", true)
+            }.toString()
+
+            emit(OllamaPullEvent.Progress(resolvedModel, "Contacting Ollama server…", 0L, 0L))
+
+            conn.outputStream.use { os ->
+                os.write(payload.toByteArray(StandardCharsets.UTF_8))
+                os.flush()
+            }
+
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val parsedErr = parseOllamaError(errBody)
+                emit(
+                    OllamaPullEvent.Error(
+                        parsedErr.ifBlank { "Ollama HTTP $code while pulling '$resolvedModel'." }
+                    )
+                )
+                return@flow
+            }
+
+            var sawSuccess = false
+            BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val parsed = parsePullProgressJson(line) ?: continue
+                    if (parsed.error != null) {
+                        emit(OllamaPullEvent.Error(parsed.error))
+                        return@flow
+                    }
+                    if (parsed.status.equals("success", ignoreCase = true)) {
+                        sawSuccess = true
+                    }
+                    emit(
+                        OllamaPullEvent.Progress(
+                            modelName = resolvedModel,
+                            status = parsed.status,
+                            completedBytes = parsed.completedBytes,
+                            totalBytes = parsed.totalBytes
+                        )
+                    )
+                }
+            }
+
+            if (sawSuccess) {
+                emit(OllamaPullEvent.Completed(resolvedModel))
+            } else {
+                emit(
+                    OllamaPullEvent.Error(
+                        "Download stream for '$resolvedModel' ended before completion. Please retry."
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Ollama pull failed ($pullUrl, model=$resolvedModel): ${e.message}")
+            val message = when (e) {
+                is ConnectException, is UnknownHostException ->
+                    "Could not reach Ollama at $pullUrl. Make sure Ollama is running and accessible from this device."
+                is SocketTimeoutException ->
+                    "Timed out downloading '$resolvedModel' from $pullUrl."
+                else -> e.localizedMessage ?: "Failed to pull '$resolvedModel'."
+            }
+            emit(OllamaPullEvent.Error(message))
+        } finally {
+            conn?.disconnect()
+        }
+    }.flowOn(Dispatchers.IO)
+
+    fun deleteModel(
+        model: String,
+        endpointUrl: String = DEFAULT_ENDPOINT_URL
+    ): Result<Unit> {
+        val resolvedModel = model.trim()
+        if (resolvedModel.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Model name is required."))
+        }
+        val deleteUrl = resolveDeleteEndpoint(endpointUrl)
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URI.create(deleteUrl).toURL()
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "DELETE"
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                doOutput = true
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 15_000
+            }
+            val payload = JSONObject().apply { put("name", resolvedModel) }.toString()
+            conn.outputStream.use { os ->
+                os.write(payload.toByteArray(StandardCharsets.UTF_8))
+                os.flush()
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val parsedErr = parseOllamaError(errBody)
+                Result.failure(
+                    IllegalStateException(
+                        parsedErr.ifBlank { "Ollama HTTP $code while removing '$resolvedModel'." }
+                    )
+                )
+            } else {
+                Result.success(Unit)
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to delete '$resolvedModel'.", e))
+        } finally {
+            conn?.disconnect()
+        }
+    }
 
     fun parseInstalledModelsJson(rawJson: String): List<String> {
         if (rawJson.isBlank()) return emptyList()

@@ -34,9 +34,11 @@ import com.herobot.engine.MathEngine
 import com.herobot.engine.NLPHelper
 import com.herobot.engine.OllamaChatTurn
 import com.herobot.engine.OllamaClient
+import com.herobot.engine.OllamaPullEvent
 import com.herobot.engine.OllamaStreamEvent
 import com.herobot.model.BotResponse
 import com.herobot.model.ChatMessage
+import com.herobot.ui.components.OllamaInstallerUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -75,7 +77,9 @@ data class ChatUiState(
     val showAccountDialog: Boolean = false,
     val showHistoryDialog: Boolean = false,
     val showModelManagerDialog: Boolean = false,
+    val showOllamaInstallerDialog: Boolean = false,
     val showRoundtableDialog: Boolean = false,
+    val ollamaInstallerState: OllamaInstallerUiState = OllamaInstallerUiState(),
     val activeSessionId: String? = null,
     val savedSessions: List<ConversationSessionSummary> = emptyList(),
     val totalRoomMessageCount: Int = 0,
@@ -133,6 +137,7 @@ class ChatViewModel(
 
     private var activeGenerationJob: Job? = null
     private var historySearchJob: Job? = null
+    private var ollamaPullJob: Job? = null
     private val _activeSessionId = MutableStateFlow<String?>(null)
     private var persistedMessages: List<ChatMessage> = emptyList()
     private var pendingUserMessage: ChatMessage? = null
@@ -1561,6 +1566,229 @@ class ChatViewModel(
                 showModelManagerDialog = false,
                 modelManagerStatusMessage = null
             )
+        }
+    }
+
+    fun openOllamaInstallerDialog() {
+        val currentUrl = _uiState.value.parameters[DBHelper.KEY_OLLAMA_URL]
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: OllamaClient.DEFAULT_ENDPOINT_URL
+        _uiState.update {
+            it.copy(
+                showOllamaInstallerDialog = true,
+                ollamaInstallerState = it.ollamaInstallerState.copy(
+                    serverUrl = OllamaClient.resolveBaseUrl(currentUrl)
+                )
+            )
+        }
+        checkOllamaConnection(currentUrl)
+    }
+
+    fun dismissOllamaInstallerDialog() {
+        _uiState.update { it.copy(showOllamaInstallerDialog = false) }
+    }
+
+    fun checkOllamaConnection(endpointUrl: String) {
+        val cleanedUrl = OllamaClient.resolveBaseUrl(endpointUrl)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                        serverUrl = cleanedUrl,
+                        isCheckingServer = true,
+                        statusMessage = "Checking Ollama at $cleanedUrl…"
+                    )
+                )
+            }
+            updateParameter(DBHelper.KEY_OLLAMA_URL, cleanedUrl)
+            val healthResult = withContext(Dispatchers.IO) {
+                OllamaClient.checkServerHealth(cleanedUrl)
+            }
+            healthResult.onSuccess { health ->
+                modelManagerRepository.syncOllamaModels(cleanedUrl)
+                _uiState.update {
+                    it.copy(
+                        ollamaInstallerState = it.ollamaInstallerState.copy(
+                            serverUrl = health.baseUrl,
+                            isCheckingServer = false,
+                            serverConnected = true,
+                            serverVersion = health.version,
+                            installedModels = health.installedModels,
+                            statusMessage = if (health.installedModels.isEmpty()) {
+                                "Connected to Ollama v${health.version}. No models installed yet — pull one below."
+                            } else {
+                                "Connected to Ollama v${health.version} (${health.installedModels.size} installed)."
+                            }
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        ollamaInstallerState = it.ollamaInstallerState.copy(
+                            serverUrl = cleanedUrl,
+                            isCheckingServer = false,
+                            serverConnected = false,
+                            serverVersion = null,
+                            installedModels = emptyList(),
+                            statusMessage = err.localizedMessage ?: "Ollama is not reachable at $cleanedUrl."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun pullOllamaModel(modelName: String, endpointUrl: String) {
+        val resolvedModel = modelName.trim()
+        val cleanedUrl = OllamaClient.resolveBaseUrl(endpointUrl)
+        if (resolvedModel.isEmpty()) {
+            _toastEvents.tryEmit("Enter a model name (e.g., gemma3:1b)")
+            return
+        }
+        ollamaPullJob?.cancel()
+        ollamaPullJob = viewModelScope.launch {
+            updateParameter(DBHelper.KEY_OLLAMA_URL, cleanedUrl)
+            _uiState.update {
+                it.copy(
+                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                        serverUrl = cleanedUrl,
+                        isPulling = true,
+                        pullingModelName = resolvedModel,
+                        pullStatusText = "Starting install for $resolvedModel…",
+                        pullCompletedBytes = 0L,
+                        pullTotalBytes = 0L,
+                        statusMessage = null
+                    )
+                )
+            }
+            try {
+                OllamaClient.pullModelStream(resolvedModel, cleanedUrl).collect { event ->
+                    when (event) {
+                        is OllamaPullEvent.Progress -> {
+                            _uiState.update {
+                                it.copy(
+                                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                                        serverConnected = true,
+                                        isPulling = true,
+                                        pullingModelName = event.modelName,
+                                        pullStatusText = event.status,
+                                        pullCompletedBytes = event.completedBytes,
+                                        pullTotalBytes = event.totalBytes
+                                    )
+                                )
+                            }
+                        }
+
+                        is OllamaPullEvent.Completed -> {
+                            updateParameter(DBHelper.KEY_MODEL, event.modelName)
+                            modelManagerRepository.syncOllamaModels(cleanedUrl)
+                            val updatedModels = withContext(Dispatchers.IO) {
+                                OllamaClient.fetchInstalledModels(cleanedUrl).getOrDefault(emptyList())
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                                        serverConnected = true,
+                                        installedModels = updatedModels,
+                                        isPulling = false,
+                                        pullingModelName = null,
+                                        pullStatusText = null,
+                                        pullCompletedBytes = 0L,
+                                        pullTotalBytes = 0L,
+                                        statusMessage = "Installed '${event.modelName}' and set as default Ollama model."
+                                    )
+                                )
+                            }
+                            _toastEvents.tryEmit("Installed Ollama model: ${event.modelName}")
+                        }
+
+                        is OllamaPullEvent.Error -> {
+                            _uiState.update {
+                                it.copy(
+                                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                                        isPulling = false,
+                                        pullingModelName = null,
+                                        pullStatusText = null,
+                                        pullCompletedBytes = 0L,
+                                        pullTotalBytes = 0L,
+                                        statusMessage = event.message
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        ollamaInstallerState = it.ollamaInstallerState.copy(
+                            isPulling = false,
+                            pullingModelName = null,
+                            pullStatusText = null,
+                            pullCompletedBytes = 0L,
+                            pullTotalBytes = 0L,
+                            statusMessage = "Install cancelled."
+                        )
+                    )
+                }
+                throw e
+            }
+        }
+    }
+
+    fun cancelOllamaPull() {
+        ollamaPullJob?.cancel()
+        ollamaPullJob = null
+    }
+
+    fun selectActiveOllamaModel(modelName: String, endpointUrl: String) {
+        val cleanedModel = modelName.trim()
+        val cleanedUrl = OllamaClient.resolveBaseUrl(endpointUrl)
+        if (cleanedModel.isEmpty()) return
+        updateParameter(DBHelper.KEY_MODEL, cleanedModel)
+        updateParameter(DBHelper.KEY_OLLAMA_URL, cleanedUrl)
+        _toastEvents.tryEmit("Default Ollama model set to $cleanedModel")
+    }
+
+    fun deleteOllamaServerModel(modelName: String, endpointUrl: String) {
+        val cleanedModel = modelName.trim()
+        val cleanedUrl = OllamaClient.resolveBaseUrl(endpointUrl)
+        if (cleanedModel.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                        deletingModelName = cleanedModel
+                    )
+                )
+            }
+            val result = withContext(Dispatchers.IO) {
+                OllamaClient.deleteModel(cleanedModel, cleanedUrl)
+            }
+            result.onSuccess {
+                modelManagerRepository.syncOllamaModels(cleanedUrl)
+                val updatedModels = withContext(Dispatchers.IO) {
+                    OllamaClient.fetchInstalledModels(cleanedUrl).getOrDefault(emptyList())
+                }
+                _uiState.update {
+                    it.copy(
+                        ollamaInstallerState = it.ollamaInstallerState.copy(
+                            deletingModelName = null,
+                            installedModels = updatedModels,
+                            statusMessage = "Removed '$cleanedModel' from Ollama server."
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        ollamaInstallerState = it.ollamaInstallerState.copy(
+                            deletingModelName = null,
+                            statusMessage = err.localizedMessage ?: "Failed to remove '$cleanedModel'."
+                        )
+                    )
+                }
+            }
         }
     }
 

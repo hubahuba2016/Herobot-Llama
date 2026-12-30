@@ -408,4 +408,33 @@ class HeroBotEngineTest {
         assertTrue(synthesis.contains("[B | m2]"))
         assertTrue(synthesis.contains("Recommended conclusion"))
     }
+
+    @Test
+    fun ollamaPullDeleteAndVersionHelpersWork() {
+        assertEquals(
+            "http://10.0.2.2:11434/api/version",
+            OllamaClient.resolveVersionEndpoint("http://10.0.2.2:11434/api/chat")
+        )
+        assertEquals(
+            "http://localhost:11434/api/pull",
+            OllamaClient.resolvePullEndpoint("http://localhost:11434/")
+        )
+        assertEquals(
+            "http://localhost:11434/api/delete",
+            OllamaClient.resolveDeleteEndpoint("http://localhost:11434/api/generate")
+        )
+
+        val progress = OllamaClient.parsePullProgressJson(
+            """{"status":"pulling layer","completed":250,"total":1000}"""
+        )
+        assertEquals("pulling layer", progress?.status)
+        assertEquals(250L, progress?.completedBytes)
+        assertEquals(1000L, progress?.totalBytes)
+        assertEquals(0.25f, progress?.progressFraction() ?: 0f, 0.001f)
+        assertNull(progress?.error)
+
+        val errorChunk = OllamaClient.parsePullProgressJson("""{"error":"pull model manifest: file does not exist"}""")
+        assertEquals("pull model manifest: file does not exist", errorChunk?.error)
+        assertNull(OllamaClient.parsePullProgressJson("not-json"))
+    }
 }

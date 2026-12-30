@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.History
@@ -113,6 +114,7 @@ import com.herobot.ui.components.AccountDialog
 import com.herobot.ui.components.ChatMessageRow
 import com.herobot.ui.components.HistoryDialog
 import com.herobot.ui.components.ModelManagerDialog
+import com.herobot.ui.components.OllamaInstallerDialog
 import com.herobot.ui.components.ParametersDialog
 import com.herobot.ui.components.RoundtableDialog
 import com.herobot.ui.components.TrainBotDialog
@@ -162,6 +164,13 @@ fun ChatScreen(
     onDeleteSession: (String) -> Unit,
     onOpenModelManagerDialog: () -> Unit,
     onDismissModelManagerDialog: () -> Unit,
+    onOpenOllamaInstallerDialog: () -> Unit,
+    onDismissOllamaInstallerDialog: () -> Unit,
+    onCheckOllamaConnection: (String) -> Unit,
+    onPullOllamaModel: (String, String) -> Unit,
+    onCancelOllamaPull: () -> Unit,
+    onSelectActiveOllamaModel: (String, String) -> Unit,
+    onDeleteOllamaServerModel: (String, String) -> Unit,
     onToggleModelEnabled: (String, Boolean) -> Unit,
     onToggleModelRoundtable: (String, Boolean) -> Unit,
     onMoveModelPriorityUp: (String) -> Unit,
@@ -310,6 +319,10 @@ fun ChatScreen(
                 onDismissModelManagerDialog()
                 onOpenParametersDialog()
             },
+            onOpenOllamaInstaller = {
+                onDismissModelManagerDialog()
+                onOpenOllamaInstallerDialog()
+            },
             onOpenParameters = {
                 onDismissModelManagerDialog()
                 onOpenParametersDialog()
@@ -318,6 +331,22 @@ fun ChatScreen(
             onUnloadOnDeviceEngine = onUnloadLocalModel,
             onSelectAccelerator = onSelectLocalAccelerator,
             onDismiss = onDismissModelManagerDialog
+        )
+    }
+
+    if (uiState.showOllamaInstallerDialog) {
+        OllamaInstallerDialog(
+            state = uiState.ollamaInstallerState,
+            activeOllamaModel = uiState.parameters[DBHelper.KEY_MODEL]
+                ?.trim()?.takeIf { it.isNotEmpty() } ?: OllamaClient.DEFAULT_MODEL,
+            isOnDeviceGemmaReady = uiState.localModelStatus is LocalModelStatus.Ready,
+            onCheckConnection = onCheckOllamaConnection,
+            onPullModel = onPullOllamaModel,
+            onCancelPull = onCancelOllamaPull,
+            onSelectActiveModel = onSelectActiveOllamaModel,
+            onDeleteServerModel = onDeleteOllamaServerModel,
+            onOpenOnDeviceInstaller = onOpenParametersDialog,
+            onDismiss = onDismissOllamaInstallerDialog
         )
     }
 
@@ -456,6 +485,20 @@ fun ChatScreen(
                                         onOpenModelManagerDialog()
                                     },
                                     modifier = Modifier.testTag("menu_model_manager_button")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.menu_install_ollama)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Download,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenOllamaInstallerDialog()
+                                    },
+                                    modifier = Modifier.testTag("menu_install_ollama_button")
                                 )
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.settings_action_cd)) },

@@ -101,6 +101,7 @@ fun ModelManagerDialog(
         endpointUrl: String?
     ) -> Unit,
     onOpenOnDeviceDownload: () -> Unit,
+    onOpenOllamaInstaller: () -> Unit,
     onOpenParameters: () -> Unit,
     onLoadOnDeviceEngine: () -> Unit,
     onUnloadOnDeviceEngine: () -> Unit,
@@ -208,6 +209,10 @@ fun ModelManagerDialog(
                         initialOllamaUrl = ollamaBaseUrl,
                         isSyncingOllama = isSyncingOllama,
                         onSyncOllamaModels = onSyncOllamaModels,
+                        onOpenOllamaInstaller = {
+                            onDismiss()
+                            onOpenOllamaInstaller()
+                        },
                         onAddCustomModel = onAddCustomModel,
                         modifier = Modifier.weight(1f)
                     )
@@ -432,6 +437,7 @@ private fun AddAndSyncTab(
     initialOllamaUrl: String,
     isSyncingOllama: Boolean,
     onSyncOllamaModels: (String) -> Unit,
+    onOpenOllamaInstaller: () -> Unit,
     onAddCustomModel: (
         provider: ModelProvider,
         modelIdentifier: String,
@@ -507,6 +513,14 @@ private fun AddAndSyncTab(
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(if (isSyncingOllama) "Syncing…" else "Sync from Ollama")
+                }
+                OutlinedButton(
+                    onClick = onOpenOllamaInstaller,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("open_ollama_installer_from_manager")
+                ) {
+                    Text("Open Ollama Installer & Setup Menu")
                 }
             }
         }
