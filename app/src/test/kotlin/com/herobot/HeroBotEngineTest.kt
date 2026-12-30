@@ -4,6 +4,8 @@ import com.herobot.ai.AssistantRole
 import com.herobot.ai.ConversationStyle
 import com.herobot.ai.GeminiChatService
 import com.herobot.ai.GeminiModelRouter
+import com.herobot.ai.LocalModelManager
+import com.herobot.ai.LocalModelUpdateState
 import com.herobot.ai.MultiModelConversationOrchestrator
 import com.herobot.ai.ReasoningSelection
 import com.herobot.ai.RoundtableTranscriptEntry
@@ -18,6 +20,9 @@ import com.herobot.engine.MathEngine
 import com.herobot.engine.NLPHelper
 import com.herobot.engine.OllamaChatTurn
 import com.herobot.engine.OllamaClient
+import com.herobot.engine.TermuxInstallInfo
+import com.herobot.engine.TermuxIntegration
+import com.herobot.engine.TermuxUpdateStatus
 import com.herobot.engine.WebSearchService
 import com.herobot.model.BotResponse
 import com.herobot.model.ChatMessage
@@ -436,5 +441,107 @@ class HeroBotEngineTest {
         val errorChunk = OllamaClient.parsePullProgressJson("""{"error":"pull model manifest: file does not exist"}""")
         assertEquals("pull model manifest: file does not exist", errorChunk?.error)
         assertNull(OllamaClient.parsePullProgressJson("not-json"))
+    }
+
+    @Test
+    fun termuxFDroidParsingAndUpdateStatusWork() {
+        val raw = """
+            {
+              "packageName": "com.termux",
+              "suggestedVersionCode": 1002,
+              "packages": [
+                {"versionName": "0.118.1", "versionCode": 1000},
+                {"versionName": "0.118.3", "versionCode": 1002}
+              ]
+            }
+        """.trimIndent()
+        val parsed = TermuxIntegration.parseFDroidPackageJson(raw)
+        assertEquals("com.termux", parsed?.packageName)
+        assertEquals("0.118.3", parsed?.latestVersionName)
+        assertEquals(1002L, parsed?.latestVersionCode)
+        assertNull(TermuxIntegration.parseFDroidPackageJson("not-json"))
+
+        val outdated = TermuxUpdateStatus(
+            localInfo = TermuxInstallInfo(
+                isTermuxInstalled = true,
+                installedVersionName = "0.118.1",
+                installedVersionCode = 1000L,
+                isFDroidInstalled = true
+            ),
+            remoteInfo = parsed
+        )
+        assertTrue(outdated.isUpdateAvailable)
+        assertFalse(outdated.isUpToDate)
+
+        val current = TermuxUpdateStatus(
+            localInfo = TermuxInstallInfo(
+                isTermuxInstalled = true,
+                installedVersionName = "0.118.3",
+                installedVersionCode = 1002L
+            ),
+            remoteInfo = parsed
+        )
+        assertFalse(current.isUpdateAvailable)
+        assertTrue(current.isUpToDate)
+    }
+
+    @Test
+    fun localModelUpdateEvaluationDetectsRevisionAndSizeChanges() {
+        val sameTag = LocalModelManager.evaluateRemoteUpdate(
+            localSizeBytes = 500L,
+            installedETag = "\"abc123\"",
+            installedLastModified = null,
+            installedSizeBytes = 500L,
+            remoteETag = "abc123",
+            remoteLastModified = null,
+            remoteSizeBytes = 500L
+        )
+        assertTrue(sameTag is LocalModelUpdateState.UpToDate)
+
+        val changedTag = LocalModelManager.evaluateRemoteUpdate(
+            localSizeBytes = 500L,
+            installedETag = "abc123",
+            installedLastModified = null,
+            installedSizeBytes = 500L,
+            remoteETag = "def456",
+            remoteLastModified = "Tue, 01 Dec 2026 00:00:00 GMT",
+            remoteSizeBytes = 512L
+        )
+        assertTrue(changedTag is LocalModelUpdateState.UpdateAvailable)
+
+        val changedSize = LocalModelManager.evaluateRemoteUpdate(
+            localSizeBytes = 500L,
+            installedETag = null,
+            installedLastModified = null,
+            installedSizeBytes = 500L,
+            remoteETag = null,
+            remoteLastModified = null,
+            remoteSizeBytes = 600L
+        )
+        assertTrue(changedSize is LocalModelUpdateState.UpdateAvailable)
+    }
+
+    @Test
+    fun ollamaDetailsAndRunningModelsParsingWork() {
+        assertEquals(
+            "http://localhost:11434/api/ps",
+            OllamaClient.resolvePsEndpoint("http://localhost:11434/api/chat")
+        )
+        val tagsJson = """
+            {
+              "models": [
+                {"name": "gemma3:1b", "digest": "sha256:abcdef1234", "size": 815000000, "modified_at": "2026-12-01T00:00:00Z"},
+                {"name": "llama3.2:1b", "digest": "sha256:9876543210", "size": 1300000000}
+              ]
+            }
+        """.trimIndent()
+        val details = OllamaClient.parseInstalledModelDetailsJson(tagsJson)
+        assertEquals(2, details.size)
+        assertEquals("gemma3:1b", details[0].name)
+        assertEquals(815000000L, details[0].sizeBytes)
+        assertEquals("sha256:abcdef1234", details[0].digest)
+
+        val psJson = """{"models":[{"name":"gemma3:1b"},{"name":"gemma3:1b"}]}"""
+        assertEquals(listOf("gemma3:1b"), OllamaClient.parseRunningModelsJson(psJson))
     }
 }

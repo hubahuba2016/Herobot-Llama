@@ -41,6 +41,24 @@ sealed interface LocalModelStatus {
     data class Error(val message: String) : LocalModelStatus
 }
 
+sealed interface LocalModelUpdateState {
+    data object Unknown : LocalModelUpdateState
+    data object Checking : LocalModelUpdateState
+    data class UpToDate(
+        val checkedAtMillis: Long,
+        val remoteLabel: String? = null
+    ) : LocalModelUpdateState
+
+    data class UpdateAvailable(
+        val remoteSizeBytes: Long?,
+        val remoteETag: String?,
+        val remoteLastModified: String?,
+        val reason: String
+    ) : LocalModelUpdateState
+
+    data class Error(val message: String) : LocalModelUpdateState
+}
+
 /**
  * Manages downloading, importing, verifying, and storing the on-device Gemma 3 1B (.litertlm) model.
  * Model files are stored privately inside filesDir/models/ (never bundled inside the APK).
@@ -59,6 +77,9 @@ class LocalModelManager(context: Context) {
 
     private val _status = MutableStateFlow(computeInitialStatus())
     val status: StateFlow<LocalModelStatus> = _status.asStateFlow()
+
+    private val _updateState = MutableStateFlow<LocalModelUpdateState>(LocalModelUpdateState.Unknown)
+    val updateState: StateFlow<LocalModelUpdateState> = _updateState.asStateFlow()
 
     private fun computeInitialStatus(): LocalModelStatus {
         return if (modelFile.exists() && modelFile.length() >= MIN_VALID_MODEL_BYTES) {
@@ -104,6 +125,86 @@ class LocalModelManager(context: Context) {
 
     fun saveAccelerator(accelerator: LocalAccelerator) {
         prefs.edit().putString(KEY_ACCELERATOR, accelerator.name).apply()
+    }
+
+    fun getInstalledMetadataLabel(): String? {
+        val lastMod = prefs.getString(KEY_INSTALLED_LAST_MODIFIED, null)?.trim()?.takeIf { it.isNotEmpty() }
+        val etag = prefs.getString(KEY_INSTALLED_ETAG, null)?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            lastMod != null -> lastMod
+            etag != null -> "ETag ${etag.take(14)}"
+            else -> null
+        }
+    }
+
+    suspend fun checkForUpdate(
+        downloadUrl: String = getSavedDownloadUrl(),
+        hfToken: String? = getSavedHfToken()
+    ): LocalModelUpdateState = withContext(Dispatchers.IO) {
+        val resolvedUrl = downloadUrl.trim().ifEmpty { DEFAULT_DOWNLOAD_URL }
+        val cleanedToken = hfToken?.trim()?.takeIf { it.isNotEmpty() }
+        _updateState.value = LocalModelUpdateState.Checking
+
+        if (getReadyModelPath() == null) {
+            val result = LocalModelUpdateState.UpdateAvailable(
+                remoteSizeBytes = null,
+                remoteETag = null,
+                remoteLastModified = null,
+                reason = "Not downloaded yet."
+            )
+            _updateState.value = result
+            return@withContext result
+        }
+
+        var conn: HttpURLConnection? = null
+        try {
+            conn = openConnectionWithRedirects(resolvedUrl, cleanedToken, method = "HEAD")
+            var code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_BAD_METHOD || code == 501) {
+                conn.disconnect()
+                conn = openConnectionWithRedirects(resolvedUrl, cleanedToken, method = "GET")
+                code = conn.responseCode
+            }
+            if (code !in 200..299) {
+                val message = when (code) {
+                    401, 403 -> "Authentication required to check updates on Hugging Face (add a Read Token)."
+                    404 -> "Remote model file not found (HTTP 404)."
+                    else -> "Update check failed (HTTP $code)."
+                }
+                val err = LocalModelUpdateState.Error(message)
+                _updateState.value = err
+                return@withContext err
+            }
+
+            val remoteETag = normalizeHeader(conn.getHeaderField("ETag"))
+            val remoteLastModified = normalizeHeader(conn.getHeaderField("Last-Modified"))
+            val remoteSize = conn.contentLengthLong.takeIf { it > 0L }
+            val checkedAt = System.currentTimeMillis()
+            prefs.edit().putLong(KEY_LAST_CHECKED_AT, checkedAt).apply()
+
+            val result = evaluateRemoteUpdate(
+                localSizeBytes = modelFile.length(),
+                installedETag = prefs.getString(KEY_INSTALLED_ETAG, null),
+                installedLastModified = prefs.getString(KEY_INSTALLED_LAST_MODIFIED, null),
+                installedSizeBytes = prefs.getLong(KEY_INSTALLED_SIZE, -1L).takeIf { it > 0L },
+                remoteETag = remoteETag,
+                remoteLastModified = remoteLastModified,
+                remoteSizeBytes = remoteSize,
+                checkedAtMillis = checkedAt
+            )
+            _updateState.value = result
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val err = LocalModelUpdateState.Error(
+                e.localizedMessage ?: "Failed to check for model updates."
+            )
+            _updateState.value = err
+            err
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     fun startDownload(downloadUrl: String, hfToken: String?) {
@@ -185,13 +286,39 @@ class LocalModelManager(context: Context) {
                     return@launch
                 }
 
-                if (modelFile.exists()) {
+                val responseETag = normalizeHeader(connection.getHeaderField("ETag"))
+                val responseLastModified = normalizeHeader(connection.getHeaderField("Last-Modified"))
+
+                val backupFile = File(modelsDir, "$DEFAULT_FILE_NAME.bak")
+                if (backupFile.exists()) backupFile.delete()
+                val hadPrevious = modelFile.exists()
+                if (hadPrevious && !modelFile.renameTo(backupFile)) {
+                    modelFile.copyTo(backupFile, overwrite = true)
                     modelFile.delete()
                 }
-                if (!tempFile.renameTo(modelFile)) {
+                val promoted = tempFile.renameTo(modelFile) || run {
                     tempFile.copyTo(modelFile, overwrite = true)
                     tempFile.delete()
+                    true
                 }
+                if (promoted && modelFile.exists()) {
+                    if (backupFile.exists()) backupFile.delete()
+                } else if (backupFile.exists()) {
+                    backupFile.renameTo(modelFile)
+                }
+
+                prefs.edit()
+                    .putString(KEY_INSTALLED_ETAG, responseETag)
+                    .putString(KEY_INSTALLED_LAST_MODIFIED, responseLastModified)
+                    .putLong(KEY_INSTALLED_SIZE, modelFile.length())
+                    .putString(KEY_INSTALLED_SOURCE_URL, resolvedUrl)
+                    .putLong(KEY_LAST_CHECKED_AT, System.currentTimeMillis())
+                    .apply()
+
+                _updateState.value = LocalModelUpdateState.UpToDate(
+                    checkedAtMillis = System.currentTimeMillis(),
+                    remoteLabel = responseLastModified ?: responseETag?.let { "ETag ${it.take(14)}" }
+                )
 
                 _status.value = LocalModelStatus.Ready(
                     filePath = modelFile.absolutePath,
@@ -253,6 +380,14 @@ class LocalModelManager(context: Context) {
                     tempFile.delete()
                 }
 
+                prefs.edit()
+                    .remove(KEY_INSTALLED_ETAG)
+                    .remove(KEY_INSTALLED_LAST_MODIFIED)
+                    .putLong(KEY_INSTALLED_SIZE, modelFile.length())
+                    .remove(KEY_INSTALLED_SOURCE_URL)
+                    .apply()
+                _updateState.value = LocalModelUpdateState.Unknown
+
                 _status.value = LocalModelStatus.Ready(
                     filePath = modelFile.absolutePath,
                     fileSizeBytes = modelFile.length()
@@ -285,19 +420,28 @@ class LocalModelManager(context: Context) {
             tempFile.delete()
             modelFile.delete()
         }
+        prefs.edit()
+            .remove(KEY_INSTALLED_ETAG)
+            .remove(KEY_INSTALLED_LAST_MODIFIED)
+            .remove(KEY_INSTALLED_SIZE)
+            .remove(KEY_INSTALLED_SOURCE_URL)
+            .remove(KEY_LAST_CHECKED_AT)
+            .apply()
+        _updateState.value = LocalModelUpdateState.Unknown
         _status.value = LocalModelStatus.NotDownloaded
     }
 
     private fun openConnectionWithRedirects(
         startUrl: String,
-        hfToken: String?
+        hfToken: String?,
+        method: String = "GET"
     ): HttpURLConnection {
         var currentUrl = startUrl
         repeat(MAX_REDIRECTS) {
             val url: URL = URI.create(currentUrl).toURL()
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
-                requestMethod = "GET"
+                requestMethod = method
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 setRequestProperty("User-Agent", "HeroBot-Android/1.0")
@@ -327,6 +471,11 @@ class LocalModelManager(context: Context) {
         private const val KEY_DOWNLOAD_URL = "download_url"
         private const val KEY_HF_TOKEN = "hf_token"
         private const val KEY_ACCELERATOR = "accelerator"
+        private const val KEY_INSTALLED_ETAG = "installed_etag"
+        private const val KEY_INSTALLED_LAST_MODIFIED = "installed_last_modified"
+        private const val KEY_INSTALLED_SIZE = "installed_size"
+        private const val KEY_INSTALLED_SOURCE_URL = "installed_source_url"
+        private const val KEY_LAST_CHECKED_AT = "last_checked_at"
         private const val MAX_REDIRECTS = 8
         private const val MIN_VALID_MODEL_BYTES = 1_000_000L
 
@@ -337,5 +486,66 @@ class LocalModelManager(context: Context) {
         const val LICENSE_URL = "https://huggingface.co/litert-community/Gemma3-1B-IT"
         const val DEFAULT_DOWNLOAD_URL =
             "https://huggingface.co/litert-community/Gemma3-1B-IT/resolve/main/gemma3-1b-it-int4.litertlm"
+
+        private fun normalizeHeader(raw: String?): String? =
+            raw?.trim()?.trim('"')?.takeIf { it.isNotEmpty() }
+
+        fun evaluateRemoteUpdate(
+            localSizeBytes: Long,
+            installedETag: String?,
+            installedLastModified: String?,
+            installedSizeBytes: Long?,
+            remoteETag: String?,
+            remoteLastModified: String?,
+            remoteSizeBytes: Long?,
+            checkedAtMillis: Long = System.currentTimeMillis()
+        ): LocalModelUpdateState {
+            val cleanLocalTag = normalizeHeader(installedETag)
+            val cleanRemoteTag = normalizeHeader(remoteETag)
+            val cleanLocalMod = normalizeHeader(installedLastModified)
+            val cleanRemoteMod = normalizeHeader(remoteLastModified)
+            val effectiveLocalSize = installedSizeBytes ?: localSizeBytes
+
+            if (cleanLocalTag != null && cleanRemoteTag != null) {
+                return if (!cleanLocalTag.equals(cleanRemoteTag, ignoreCase = true)) {
+                    LocalModelUpdateState.UpdateAvailable(
+                        remoteSizeBytes = remoteSizeBytes,
+                        remoteETag = cleanRemoteTag,
+                        remoteLastModified = cleanRemoteMod,
+                        reason = "Remote file revision changed."
+                    )
+                } else {
+                    LocalModelUpdateState.UpToDate(
+                        checkedAtMillis = checkedAtMillis,
+                        remoteLabel = cleanRemoteMod ?: "ETag ${cleanRemoteTag.take(14)}"
+                    )
+                }
+            }
+
+            if (cleanLocalMod != null && cleanRemoteMod != null &&
+                !cleanLocalMod.equals(cleanRemoteMod, ignoreCase = true)
+            ) {
+                return LocalModelUpdateState.UpdateAvailable(
+                    remoteSizeBytes = remoteSizeBytes,
+                    remoteETag = cleanRemoteTag,
+                    remoteLastModified = cleanRemoteMod,
+                    reason = "Newer build published ($cleanRemoteMod)."
+                )
+            }
+
+            if (remoteSizeBytes != null && remoteSizeBytes > 0L && effectiveLocalSize != remoteSizeBytes) {
+                return LocalModelUpdateState.UpdateAvailable(
+                    remoteSizeBytes = remoteSizeBytes,
+                    remoteETag = cleanRemoteTag,
+                    remoteLastModified = cleanRemoteMod,
+                    reason = "Remote file size changed ($effectiveLocalSize → $remoteSizeBytes bytes)."
+                )
+            }
+
+            return LocalModelUpdateState.UpToDate(
+                checkedAtMillis = checkedAtMillis,
+                remoteLabel = cleanRemoteMod ?: cleanRemoteTag?.let { "ETag ${it.take(14)}" }
+            )
+        }
     }
 }

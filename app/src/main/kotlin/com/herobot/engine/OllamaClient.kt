@@ -35,6 +35,13 @@ data class OllamaServerHealth(
     val installedModels: List<String>
 )
 
+data class OllamaInstalledModel(
+    val name: String,
+    val digest: String? = null,
+    val sizeBytes: Long = 0L,
+    val modifiedAt: String? = null
+)
+
 data class OllamaPullProgress(
     val status: String,
     val completedBytes: Long = 0L,
@@ -104,6 +111,9 @@ object OllamaClient {
 
     fun resolveDeleteEndpoint(endpointUrl: String): String =
         "${resolveBaseUrl(endpointUrl)}/api/delete"
+
+    fun resolvePsEndpoint(endpointUrl: String): String =
+        "${resolveBaseUrl(endpointUrl)}/api/ps"
 
     fun parsePullProgressJson(rawLine: String): OllamaPullProgress? {
         if (rawLine.isBlank()) return null
@@ -306,7 +316,36 @@ object OllamaClient {
         }
     }
 
-    fun parseInstalledModelsJson(rawJson: String): List<String> {
+    fun parseInstalledModelsJson(rawJson: String): List<String> =
+        parseInstalledModelDetailsJson(rawJson).map { it.name }
+
+    fun parseInstalledModelDetailsJson(rawJson: String): List<OllamaInstalledModel> {
+        if (rawJson.isBlank()) return emptyList()
+        return try {
+            val root = JSONObject(rawJson)
+            val modelsArray = root.optJSONArray("models") ?: return emptyList()
+            val seen = mutableSetOf<String>()
+            buildList {
+                for (i in 0 until modelsArray.length()) {
+                    val obj = modelsArray.optJSONObject(i) ?: continue
+                    val name = obj.optString("name").trim()
+                    if (name.isEmpty() || !seen.add(name)) continue
+                    add(
+                        OllamaInstalledModel(
+                            name = name,
+                            digest = obj.optString("digest", "").trim().takeIf { it.isNotEmpty() },
+                            sizeBytes = obj.optLong("size", 0L).coerceAtLeast(0L),
+                            modifiedAt = obj.optString("modified_at", "").trim().takeIf { it.isNotEmpty() }
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun parseRunningModelsJson(rawJson: String): List<String> {
         if (rawJson.isBlank()) return emptyList()
         return try {
             val root = JSONObject(rawJson)
@@ -324,7 +363,10 @@ object OllamaClient {
         }
     }
 
-    fun fetchInstalledModels(endpointUrl: String = DEFAULT_ENDPOINT_URL): Result<List<String>> {
+    fun fetchInstalledModels(endpointUrl: String = DEFAULT_ENDPOINT_URL): Result<List<String>> =
+        fetchInstalledModelDetails(endpointUrl).map { list -> list.map { it.name } }
+
+    fun fetchInstalledModelDetails(endpointUrl: String = DEFAULT_ENDPOINT_URL): Result<List<OllamaInstalledModel>> {
         var conn: HttpURLConnection? = null
         val tagsUrl = resolveTagsEndpoint(endpointUrl)
         return try {
@@ -339,7 +381,7 @@ object OllamaClient {
                 return Result.failure(IllegalStateException("Ollama HTTP $code at $tagsUrl"))
             }
             val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            Result.success(parseInstalledModelsJson(body))
+            Result.success(parseInstalledModelDetailsJson(body))
         } catch (e: Exception) {
             val message = when (e) {
                 is ConnectException, is UnknownHostException ->
@@ -347,6 +389,36 @@ object OllamaClient {
                 is SocketTimeoutException ->
                     "Timed out reaching Ollama at $tagsUrl."
                 else -> e.localizedMessage ?: "Failed to query Ollama models."
+            }
+            Result.failure(IllegalStateException(message, e))
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun fetchRunningModels(endpointUrl: String = DEFAULT_ENDPOINT_URL): Result<List<String>> {
+        var conn: HttpURLConnection? = null
+        val psUrl = resolvePsEndpoint(endpointUrl)
+        return try {
+            val url = URI.create(psUrl).toURL()
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 8_000
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                return Result.failure(IllegalStateException("Ollama HTTP $code at $psUrl"))
+            }
+            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            Result.success(parseRunningModelsJson(body))
+        } catch (e: Exception) {
+            val message = when (e) {
+                is ConnectException, is UnknownHostException ->
+                    "Could not reach Ollama at $psUrl."
+                is SocketTimeoutException ->
+                    "Timed out reaching Ollama at $psUrl."
+                else -> e.localizedMessage ?: "Failed to query running Ollama models."
             }
             Result.failure(IllegalStateException(message, e))
         } finally {

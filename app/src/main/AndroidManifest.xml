@@ -7,6 +7,8 @@
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
+        <package android:name="com.termux" />
+        <package android:name="org.fdroid.fdroid" />
     </queries>
 
     <application

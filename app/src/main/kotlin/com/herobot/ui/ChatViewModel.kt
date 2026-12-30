@@ -1,5 +1,6 @@
 package com.herobot.ui
 
+import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
@@ -13,6 +14,7 @@ import com.herobot.ai.GeminiStreamEvent
 import com.herobot.ai.LocalAccelerator
 import com.herobot.ai.LocalModelManager
 import com.herobot.ai.LocalModelStatus
+import com.herobot.ai.LocalModelUpdateState
 import com.herobot.ai.ModelManagerRepository
 import com.herobot.ai.MultiModelConversationOrchestrator
 import com.herobot.ai.OnDeviceEngineState
@@ -34,10 +36,15 @@ import com.herobot.engine.MathEngine
 import com.herobot.engine.NLPHelper
 import com.herobot.engine.OllamaChatTurn
 import com.herobot.engine.OllamaClient
+import com.herobot.engine.OllamaInstalledModel
 import com.herobot.engine.OllamaPullEvent
 import com.herobot.engine.OllamaStreamEvent
+import com.herobot.engine.TermuxIntegration
+import com.herobot.engine.TermuxUpdateStatus
 import com.herobot.model.BotResponse
 import com.herobot.model.ChatMessage
+import com.herobot.ui.components.ConsoleLine
+import com.herobot.ui.components.ConsoleLineLevel
 import com.herobot.ui.components.OllamaInstallerUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -78,8 +85,17 @@ data class ChatUiState(
     val showHistoryDialog: Boolean = false,
     val showModelManagerDialog: Boolean = false,
     val showOllamaInstallerDialog: Boolean = false,
+    val showTermuxConsoleDialog: Boolean = false,
     val showRoundtableDialog: Boolean = false,
     val ollamaInstallerState: OllamaInstallerUiState = OllamaInstallerUiState(),
+    val termuxUpdateStatus: TermuxUpdateStatus? = null,
+    val consoleLines: List<ConsoleLine> = emptyList(),
+    val isConsoleRunningCommand: Boolean = false,
+    val ollamaInstalledDetails: List<OllamaInstalledModel> = emptyList(),
+    val ollamaRunningModels: List<String> = emptyList(),
+    val isUpdatingAllOllama: Boolean = false,
+    val localModelUpdateState: LocalModelUpdateState = LocalModelUpdateState.Unknown,
+    val localModelMetaLabel: String? = null,
     val activeSessionId: String? = null,
     val savedSessions: List<ConversationSessionSummary> = emptyList(),
     val totalRoomMessageCount: Int = 0,
@@ -138,6 +154,7 @@ class ChatViewModel(
     private var activeGenerationJob: Job? = null
     private var historySearchJob: Job? = null
     private var ollamaPullJob: Job? = null
+    private var nextConsoleLineId: Long = 1L
     private val _activeSessionId = MutableStateFlow<String?>(null)
     private var persistedMessages: List<ChatMessage> = emptyList()
     private var pendingUserMessage: ChatMessage? = null
@@ -155,6 +172,8 @@ class ChatViewModel(
             hasPersonalApiKey = initialPersonalKey.isNotEmpty(),
             personalApiKey = initialPersonalKey,
             localModelStatus = localModelManager.status.value,
+            localModelUpdateState = localModelManager.updateState.value,
+            localModelMetaLabel = localModelManager.getInstalledMetadataLabel(),
             onDeviceEngineState = onDeviceGemmaService.engineState.value,
             localAccelerator = localModelManager.getSavedAccelerator(),
             localModelUrl = localModelManager.getSavedDownloadUrl(),
@@ -187,7 +206,18 @@ class ChatViewModel(
 
         viewModelScope.launch {
             localModelManager.status.collect { status ->
-                _uiState.update { it.copy(localModelStatus = status) }
+                _uiState.update {
+                    it.copy(
+                        localModelStatus = status,
+                        localModelMetaLabel = localModelManager.getInstalledMetadataLabel()
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            localModelManager.updateState.collect { updateState ->
+                _uiState.update { it.copy(localModelUpdateState = updateState) }
             }
         }
 
@@ -1788,6 +1818,433 @@ class ChatViewModel(
                         )
                     )
                 }
+            }
+        }
+    }
+
+    private fun appendConsoleLine(text: String, level: ConsoleLineLevel = ConsoleLineLevel.OUTPUT) {
+        val line = ConsoleLine(id = nextConsoleLineId++, text = text, level = level)
+        _uiState.update { state ->
+            val updated = (state.consoleLines + line).takeLast(250)
+            state.copy(consoleLines = updated)
+        }
+    }
+
+    fun clearConsoleLines() {
+        _uiState.update { it.copy(consoleLines = emptyList()) }
+    }
+
+    fun openTermuxConsoleDialog(context: Context) {
+        val localTermux = TermuxIntegration.inspectLocalInstallation(context)
+        val existingLines = _uiState.value.consoleLines
+        _uiState.update {
+            it.copy(
+                showTermuxConsoleDialog = true,
+                termuxUpdateStatus = it.termuxUpdateStatus?.copy(localInfo = localTermux)
+                    ?: TermuxUpdateStatus(localInfo = localTermux)
+            )
+        }
+        if (existingLines.isEmpty()) {
+            appendConsoleLine("HeroBot Termux Companion Console — type 'help' for commands.", ConsoleLineLevel.INFO)
+            appendConsoleLine(
+                "Note: Commands run via Ollama HTTP API & F-Droid update API (no sideloaded binaries).",
+                ConsoleLineLevel.INFO
+            )
+        }
+        checkTermuxUpdateFromFDroid(context)
+        refreshOllamaDetails()
+    }
+
+    fun dismissTermuxConsoleDialog() {
+        _uiState.update { it.copy(showTermuxConsoleDialog = false) }
+    }
+
+    fun checkTermuxUpdateFromFDroid(context: Context) {
+        val localInfo = TermuxIntegration.inspectLocalInstallation(context)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    termuxUpdateStatus = TermuxUpdateStatus(
+                        localInfo = localInfo,
+                        remoteInfo = it.termuxUpdateStatus?.remoteInfo,
+                        isChecking = true
+                    )
+                )
+            }
+            val result = TermuxIntegration.fetchLatestTermuxFromFDroid()
+            result.onSuccess { remote ->
+                val status = TermuxUpdateStatus(
+                    localInfo = localInfo,
+                    remoteInfo = remote,
+                    isChecking = false,
+                    errorMessage = null
+                )
+                _uiState.update { it.copy(termuxUpdateStatus = status) }
+            }.onFailure { err ->
+                val status = TermuxUpdateStatus(
+                    localInfo = localInfo,
+                    remoteInfo = null,
+                    isChecking = false,
+                    errorMessage = err.localizedMessage ?: "Could not reach F-Droid API."
+                )
+                _uiState.update { it.copy(termuxUpdateStatus = status) }
+            }
+        }
+    }
+
+    fun checkLocalModelUpdate() {
+        viewModelScope.launch {
+            val url = _uiState.value.localModelUrl
+            val token = _uiState.value.huggingFaceToken
+            localModelManager.checkForUpdate(url, token)
+        }
+    }
+
+    fun updateOnDeviceGemma() {
+        downloadOnDeviceGemma(_uiState.value.localModelUrl, _uiState.value.huggingFaceToken)
+    }
+
+    fun refreshOllamaDetails(endpointUrl: String? = null) {
+        val resolvedUrl = OllamaClient.resolveBaseUrl(
+            endpointUrl
+                ?: _uiState.value.parameters[DBHelper.KEY_OLLAMA_URL]
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?: OllamaClient.DEFAULT_ENDPOINT_URL
+        )
+        viewModelScope.launch {
+            val detailsResult = withContext(Dispatchers.IO) {
+                OllamaClient.fetchInstalledModelDetails(resolvedUrl)
+            }
+            val runningResult = withContext(Dispatchers.IO) {
+                OllamaClient.fetchRunningModels(resolvedUrl)
+            }
+            detailsResult.onSuccess { details ->
+                _uiState.update {
+                    it.copy(
+                        ollamaInstalledDetails = details,
+                        ollamaRunningModels = runningResult.getOrDefault(emptyList()),
+                        ollamaInstallerState = it.ollamaInstallerState.copy(
+                            serverUrl = resolvedUrl,
+                            serverConnected = true,
+                            installedModels = details.map { m -> m.name }
+                        )
+                    )
+                }
+            }.onFailure {
+                _uiState.update { state ->
+                    state.copy(
+                        ollamaRunningModels = emptyList()
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateOllamaModelFromConsole(modelName: String) {
+        val resolvedUrl = OllamaClient.resolveBaseUrl(
+            _uiState.value.parameters[DBHelper.KEY_OLLAMA_URL]
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?: OllamaClient.DEFAULT_ENDPOINT_URL
+        )
+        val cleaned = modelName.trim()
+        if (cleaned.isEmpty()) return
+        appendConsoleLine("$ ollama pull $cleaned", ConsoleLineLevel.PROMPT)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isConsoleRunningCommand = true,
+                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                        isPulling = true,
+                        pullingModelName = cleaned
+                    )
+                )
+            }
+            var lastLoggedStatus = ""
+            OllamaClient.pullModelStream(cleaned, resolvedUrl).collect { event ->
+                when (event) {
+                    is OllamaPullEvent.Progress -> {
+                        val pctSuffix = if (event.totalBytes > 0L) {
+                            val pct = ((event.completedBytes * 100L) / event.totalBytes).toInt()
+                            " ($pct%)"
+                        } else ""
+                        val summary = "${event.status}$pctSuffix"
+                        if (summary != lastLoggedStatus && (pctSuffix.isEmpty() || summary.endsWith("0%)") || summary.endsWith("5%)") || summary.contains("100%"))) {
+                            lastLoggedStatus = summary
+                            appendConsoleLine("  $summary", ConsoleLineLevel.INFO)
+                        }
+                    }
+                    is OllamaPullEvent.Completed -> {
+                        appendConsoleLine("✓ Updated/installed '${event.modelName}'.", ConsoleLineLevel.SUCCESS)
+                        modelManagerRepository.syncOllamaModels(resolvedUrl)
+                    }
+                    is OllamaPullEvent.Error -> {
+                        appendConsoleLine("✗ ${event.message}", ConsoleLineLevel.ERROR)
+                    }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    isConsoleRunningCommand = false,
+                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                        isPulling = false,
+                        pullingModelName = null
+                    )
+                )
+            }
+            refreshOllamaDetails(resolvedUrl)
+        }
+    }
+
+    fun updateAllOllamaModels() {
+        val resolvedUrl = OllamaClient.resolveBaseUrl(
+            _uiState.value.parameters[DBHelper.KEY_OLLAMA_URL]
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?: OllamaClient.DEFAULT_ENDPOINT_URL
+        )
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingAllOllama = true, isConsoleRunningCommand = true) }
+            appendConsoleLine("$ ollama update --all", ConsoleLineLevel.PROMPT)
+            val listResult = withContext(Dispatchers.IO) {
+                OllamaClient.fetchInstalledModelDetails(resolvedUrl)
+            }
+            val models = listResult.getOrNull().orEmpty()
+            if (listResult.isFailure) {
+                appendConsoleLine("✗ ${listResult.exceptionOrNull()?.localizedMessage ?: "Ollama unreachable at $resolvedUrl"}", ConsoleLineLevel.ERROR)
+                _uiState.update { it.copy(isUpdatingAllOllama = false, isConsoleRunningCommand = false) }
+                return@launch
+            }
+            if (models.isEmpty()) {
+                appendConsoleLine("No installed Ollama models found to update.", ConsoleLineLevel.INFO)
+                _uiState.update { it.copy(isUpdatingAllOllama = false, isConsoleRunningCommand = false) }
+                return@launch
+            }
+            appendConsoleLine("Updating ${models.size} installed Ollama model(s)…", ConsoleLineLevel.INFO)
+            var successCount = 0
+            for (model in models) {
+                appendConsoleLine("→ Pulling ${model.name}…", ConsoleLineLevel.INFO)
+                _uiState.update {
+                    it.copy(
+                        ollamaInstallerState = it.ollamaInstallerState.copy(
+                            isPulling = true,
+                            pullingModelName = model.name
+                        )
+                    )
+                }
+                OllamaClient.pullModelStream(model.name, resolvedUrl).collect { event ->
+                    when (event) {
+                        is OllamaPullEvent.Completed -> {
+                            successCount++
+                            appendConsoleLine("  ✓ ${event.modelName} is up to date.", ConsoleLineLevel.SUCCESS)
+                        }
+                        is OllamaPullEvent.Error -> {
+                            appendConsoleLine("  ✗ ${model.name}: ${event.message}", ConsoleLineLevel.ERROR)
+                        }
+                        is OllamaPullEvent.Progress -> Unit
+                    }
+                }
+            }
+            modelManagerRepository.syncOllamaModels(resolvedUrl)
+            appendConsoleLine("Finished updating $successCount/${models.size} Ollama model(s).", ConsoleLineLevel.SUCCESS)
+            _uiState.update {
+                it.copy(
+                    isUpdatingAllOllama = false,
+                    isConsoleRunningCommand = false,
+                    ollamaInstallerState = it.ollamaInstallerState.copy(
+                        isPulling = false,
+                        pullingModelName = null
+                    )
+                )
+            }
+            refreshOllamaDetails(resolvedUrl)
+        }
+    }
+
+    fun runConsoleCommand(rawCommand: String, context: Context) {
+        val cmd = rawCommand.trim()
+        if (cmd.isEmpty()) return
+        if (cmd.equals("clear", ignoreCase = true)) {
+            clearConsoleLines()
+            return
+        }
+        if (cmd.startsWith("ollama pull ", ignoreCase = true) ||
+            cmd.startsWith("ollama update ", ignoreCase = true)
+        ) {
+            val arg = cmd.substringAfter(" ").substringAfter(" ").trim()
+            if (arg.equals("--all", ignoreCase = true) || arg.equals("all", ignoreCase = true)) {
+                updateAllOllamaModels()
+            } else {
+                updateOllamaModelFromConsole(arg)
+            }
+            return
+        }
+
+        appendConsoleLine("$ $cmd", ConsoleLineLevel.PROMPT)
+        val resolvedUrl = OllamaClient.resolveBaseUrl(
+            _uiState.value.parameters[DBHelper.KEY_OLLAMA_URL]
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?: OllamaClient.DEFAULT_ENDPOINT_URL
+        )
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isConsoleRunningCommand = true) }
+            try {
+                when {
+                    cmd.equals("help", ignoreCase = true) -> {
+                        appendConsoleLine("Available commands:", ConsoleLineLevel.INFO)
+                        appendConsoleLine("  status                  Show Termux, Gemma 3 1B & Ollama status")
+                        appendConsoleLine("  ollama version          Check Ollama server version")
+                        appendConsoleLine("  ollama list             List installed Ollama models + size/digest")
+                        appendConsoleLine("  ollama ps               Show currently loaded/running models")
+                        appendConsoleLine("  ollama pull <model>     Install or update an Ollama model")
+                        appendConsoleLine("  ollama update <model>   Refresh layers for an installed model")
+                        appendConsoleLine("  ollama update --all     Update every installed Ollama model")
+                        appendConsoleLine("  ollama rm <model>       Delete a model from Ollama server")
+                        appendConsoleLine("  termux-check            Check latest Termux version on F-Droid")
+                        appendConsoleLine("  gemma-check             Check remote update for On-Device Gemma 3 1B")
+                        appendConsoleLine("  clear                   Clear console output")
+                    }
+
+                    cmd.equals("status", ignoreCase = true) -> {
+                        val termuxInfo = TermuxIntegration.inspectLocalInstallation(context)
+                        val termuxStr = if (termuxInfo.isTermuxInstalled) {
+                            "Installed (v${termuxInfo.installedVersionName ?: "?"})"
+                        } else {
+                            "Not installed (get from F-Droid in Updates tab)"
+                        }
+                        val gemmaStr = when (val s = _uiState.value.localModelStatus) {
+                            is LocalModelStatus.Ready -> "Ready (${s.fileSizeBytes / (1024 * 1024)} MB)"
+                            is LocalModelStatus.Downloading -> "Downloading…"
+                            is LocalModelStatus.Importing -> "Importing…"
+                            is LocalModelStatus.NotDownloaded -> "Not downloaded"
+                            is LocalModelStatus.Error -> "Error: ${s.message}"
+                        }
+                        appendConsoleLine("Termux (F-Droid): $termuxStr")
+                        appendConsoleLine("F-Droid client:   ${if (termuxInfo.isFDroidInstalled) "Installed" else "Not installed"}")
+                        appendConsoleLine("On-Device Gemma:  $gemmaStr")
+                        appendConsoleLine("Ollama endpoint:  $resolvedUrl")
+                        val health = withContext(Dispatchers.IO) { OllamaClient.checkServerHealth(resolvedUrl) }
+                        health.onSuccess {
+                            appendConsoleLine("Ollama server:    Online v${it.version} (${it.installedModels.size} models)", ConsoleLineLevel.SUCCESS)
+                        }.onFailure {
+                            appendConsoleLine("Ollama server:    Offline (${it.localizedMessage})", ConsoleLineLevel.ERROR)
+                        }
+                    }
+
+                    cmd.equals("ollama version", ignoreCase = true) ||
+                        cmd.equals("ollama --version", ignoreCase = true) -> {
+                        val health = withContext(Dispatchers.IO) { OllamaClient.checkServerHealth(resolvedUrl) }
+                        health.onSuccess {
+                            appendConsoleLine("ollama version is ${it.version} ($resolvedUrl)", ConsoleLineLevel.SUCCESS)
+                        }.onFailure {
+                            appendConsoleLine("✗ ${it.localizedMessage ?: "Ollama offline."}", ConsoleLineLevel.ERROR)
+                        }
+                    }
+
+                    cmd.equals("ollama list", ignoreCase = true) -> {
+                        val details = withContext(Dispatchers.IO) {
+                            OllamaClient.fetchInstalledModelDetails(resolvedUrl)
+                        }
+                        details.onSuccess { list ->
+                            _uiState.update { it.copy(ollamaInstalledDetails = list) }
+                            if (list.isEmpty()) {
+                                appendConsoleLine("No Ollama models installed at $resolvedUrl.", ConsoleLineLevel.INFO)
+                            } else {
+                                appendConsoleLine("NAME                       SIZE        DIGEST", ConsoleLineLevel.INFO)
+                                list.forEach { m ->
+                                    val sizeLabel = if (m.sizeBytes > 0L) {
+                                        val mb = m.sizeBytes / (1024 * 1024)
+                                        if (mb >= 1024) "%.1f GB".format(mb / 1024.0) else "$mb MB"
+                                    } else "?"
+                                    val digest = m.digest?.take(10) ?: "-"
+                                    appendConsoleLine("${m.name.padEnd(26)} ${sizeLabel.padEnd(11)} $digest")
+                                }
+                            }
+                        }.onFailure {
+                            appendConsoleLine("✗ ${it.localizedMessage ?: "Failed to list models."}", ConsoleLineLevel.ERROR)
+                        }
+                    }
+
+                    cmd.equals("ollama ps", ignoreCase = true) -> {
+                        val running = withContext(Dispatchers.IO) {
+                            OllamaClient.fetchRunningModels(resolvedUrl)
+                        }
+                        running.onSuccess { list ->
+                            _uiState.update { it.copy(ollamaRunningModels = list) }
+                            if (list.isEmpty()) {
+                                appendConsoleLine("No models currently loaded in memory.", ConsoleLineLevel.INFO)
+                            } else {
+                                appendConsoleLine("Running models:", ConsoleLineLevel.SUCCESS)
+                                list.forEach { name -> appendConsoleLine("  • $name") }
+                            }
+                        }.onFailure {
+                            appendConsoleLine("✗ ${it.localizedMessage ?: "Failed to check /api/ps."}", ConsoleLineLevel.ERROR)
+                        }
+                    }
+
+                    cmd.startsWith("ollama rm ", ignoreCase = true) ||
+                        cmd.startsWith("ollama delete ", ignoreCase = true) -> {
+                        val target = cmd.substringAfter(" ").substringAfter(" ").trim()
+                        if (target.isEmpty()) {
+                            appendConsoleLine("Usage: ollama rm <model>", ConsoleLineLevel.ERROR)
+                        } else {
+                            val del = withContext(Dispatchers.IO) {
+                                OllamaClient.deleteModel(target, resolvedUrl)
+                            }
+                            del.onSuccess {
+                                modelManagerRepository.syncOllamaModels(resolvedUrl)
+                                appendConsoleLine("✓ Deleted '$target'.", ConsoleLineLevel.SUCCESS)
+                                refreshOllamaDetails(resolvedUrl)
+                            }.onFailure {
+                                appendConsoleLine("✗ ${it.localizedMessage ?: "Delete failed."}", ConsoleLineLevel.ERROR)
+                            }
+                        }
+                    }
+
+                    cmd.equals("termux-check", ignoreCase = true) ||
+                        cmd.equals("termux-update", ignoreCase = true) -> {
+                        val localInfo = TermuxIntegration.inspectLocalInstallation(context)
+                        val remote = TermuxIntegration.fetchLatestTermuxFromFDroid()
+                        remote.onSuccess { info ->
+                            val status = TermuxUpdateStatus(localInfo = localInfo, remoteInfo = info)
+                            _uiState.update { it.copy(termuxUpdateStatus = status) }
+                            appendConsoleLine("Local Termux:  ${if (localInfo.isTermuxInstalled) "v${localInfo.installedVersionName} (code ${localInfo.installedVersionCode})" else "Not installed"}")
+                            appendConsoleLine("F-Droid latest: v${info.latestVersionName ?: "?"} (code ${info.latestVersionCode})")
+                            val msg = when {
+                                !localInfo.isTermuxInstalled -> "Install Termux from F-Droid in the Updates tab."
+                                status.isUpdateAvailable -> "Update available! Open Updates tab → Update via F-Droid."
+                                else -> "Termux is up to date."
+                            }
+                            appendConsoleLine(msg, if (status.isUpToDate) ConsoleLineLevel.SUCCESS else ConsoleLineLevel.INFO)
+                        }.onFailure {
+                            appendConsoleLine("✗ ${it.localizedMessage ?: "F-Droid check failed."}", ConsoleLineLevel.ERROR)
+                        }
+                    }
+
+                    cmd.equals("gemma-check", ignoreCase = true) -> {
+                        val result = localModelManager.checkForUpdate(
+                            _uiState.value.localModelUrl,
+                            _uiState.value.huggingFaceToken
+                        )
+                        when (result) {
+                            is LocalModelUpdateState.UpToDate ->
+                                appendConsoleLine("✓ On-device Gemma 3 1B is up to date.", ConsoleLineLevel.SUCCESS)
+                            is LocalModelUpdateState.UpdateAvailable ->
+                                appendConsoleLine("↑ Update available: ${result.reason}", ConsoleLineLevel.INFO)
+                            is LocalModelUpdateState.Error ->
+                                appendConsoleLine("✗ ${result.message}", ConsoleLineLevel.ERROR)
+                            else -> Unit
+                        }
+                    }
+
+                    else -> {
+                        appendConsoleLine(
+                            "Unknown command: '$cmd'. Type 'help' for supported commands, or copy shell scripts from the Scripts tab to run directly in Termux.",
+                            ConsoleLineLevel.ERROR
+                        )
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isConsoleRunningCommand = false) }
             }
         }
     }

@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
@@ -117,6 +118,7 @@ import com.herobot.ui.components.ModelManagerDialog
 import com.herobot.ui.components.OllamaInstallerDialog
 import com.herobot.ui.components.ParametersDialog
 import com.herobot.ui.components.RoundtableDialog
+import com.herobot.ui.components.TermuxConsoleDialog
 import com.herobot.ui.components.TrainBotDialog
 
 private val STARTER_PROMPTS = listOf(
@@ -171,6 +173,16 @@ fun ChatScreen(
     onCancelOllamaPull: () -> Unit,
     onSelectActiveOllamaModel: (String, String) -> Unit,
     onDeleteOllamaServerModel: (String, String) -> Unit,
+    onOpenTermuxConsoleDialog: () -> Unit,
+    onDismissTermuxConsoleDialog: () -> Unit,
+    onRunConsoleCommand: (String) -> Unit,
+    onClearConsoleLines: () -> Unit,
+    onCheckTermuxUpdate: () -> Unit,
+    onCheckLocalModelUpdate: () -> Unit,
+    onUpdateLocalModel: () -> Unit,
+    onRefreshOllamaDetails: () -> Unit,
+    onUpdateOllamaModelFromConsole: (String) -> Unit,
+    onUpdateAllOllamaModels: () -> Unit,
     onToggleModelEnabled: (String, Boolean) -> Unit,
     onToggleModelRoundtable: (String, Boolean) -> Unit,
     onMoveModelPriorityUp: (String) -> Unit,
@@ -346,7 +358,36 @@ fun ChatScreen(
             onSelectActiveModel = onSelectActiveOllamaModel,
             onDeleteServerModel = onDeleteOllamaServerModel,
             onOpenOnDeviceInstaller = onOpenParametersDialog,
+            onOpenTermuxConsole = onOpenTermuxConsoleDialog,
             onDismiss = onDismissOllamaInstallerDialog
+        )
+    }
+
+    if (uiState.showTermuxConsoleDialog) {
+        TermuxConsoleDialog(
+            ollamaUrl = uiState.parameters[DBHelper.KEY_OLLAMA_URL]
+                ?.trim()?.takeIf { it.isNotEmpty() } ?: OllamaClient.DEFAULT_ENDPOINT_URL,
+            consoleLines = uiState.consoleLines,
+            isRunningCommand = uiState.isConsoleRunningCommand,
+            termuxUpdateStatus = uiState.termuxUpdateStatus,
+            localModelStatus = uiState.localModelStatus,
+            localModelUpdateState = uiState.localModelUpdateState,
+            localModelMetaLabel = uiState.localModelMetaLabel,
+            ollamaInstalledDetails = uiState.ollamaInstalledDetails,
+            ollamaRunningModels = uiState.ollamaRunningModels,
+            isUpdatingAllOllama = uiState.isUpdatingAllOllama,
+            isPullingOllama = uiState.ollamaInstallerState.isPulling,
+            pullingModelName = uiState.ollamaInstallerState.pullingModelName,
+            onRunCommand = onRunConsoleCommand,
+            onClearConsole = onClearConsoleLines,
+            onCheckTermuxUpdate = onCheckTermuxUpdate,
+            onCheckLocalModelUpdate = onCheckLocalModelUpdate,
+            onUpdateLocalModel = onUpdateLocalModel,
+            onRefreshOllamaDetails = onRefreshOllamaDetails,
+            onUpdateOllamaModel = onUpdateOllamaModelFromConsole,
+            onUpdateAllOllamaModels = onUpdateAllOllamaModels,
+            onOpenOnDeviceInstaller = onOpenParametersDialog,
+            onDismiss = onDismissTermuxConsoleDialog
         )
     }
 
@@ -499,6 +540,20 @@ fun ChatScreen(
                                         onOpenOllamaInstallerDialog()
                                     },
                                     modifier = Modifier.testTag("menu_install_ollama_button")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.menu_termux_console)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Terminal,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenTermuxConsoleDialog()
+                                    },
+                                    modifier = Modifier.testTag("menu_termux_console_button")
                                 )
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.settings_action_cd)) },

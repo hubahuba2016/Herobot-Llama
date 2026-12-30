@@ -104,6 +104,7 @@ fun OllamaInstallerDialog(
     onSelectActiveModel: (modelName: String, serverUrl: String) -> Unit,
     onDeleteServerModel: (modelName: String, serverUrl: String) -> Unit,
     onOpenOnDeviceInstaller: () -> Unit,
+    onOpenTermuxConsole: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -578,6 +579,24 @@ fun OllamaInstallerDialog(
                                 command = "pkg install ollama && ollama serve",
                                 onCopy = { copyToClipboard(context, "Termux Ollama command", it) }
                             )
+                            OutlinedButton(
+                                onClick = {
+                                    onDismiss()
+                                    onOpenTermuxConsole()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("ollama_open_termux_console_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Terminal,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Open Termux Console & Model Updater")
+                            }
                         }
                     }
                 }
